@@ -321,13 +321,16 @@ plugins {
 # }
 
 ## L2 FIB
-# l2fib {
+l2fib {
     ## l2fib hash table size.
     #  table-size 512M
 
     ## l2fib hash table number of buckets. Must be power of 2.
-    #  num-buckets 524288
-# }
+    ## The L2 MAC event scanner walks every bucket on each scan, however few
+    ## MACs there are, so VPP's default of 256K buckets keeps vpp_main busy.
+    ## A bucket that fills up grows, so this doesn't limit the number of MACs.
+    num-buckets 16384
+}
 
 ## ipsec
 # {
