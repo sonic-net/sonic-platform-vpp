@@ -10,8 +10,9 @@
 6. [SAI API Calls](#6-sai-api-calls)
 7. [VPP Implementation](#7-vpp-implementation)
 8. [VPP P2MP Tunnel SONiC Adaptation](#8-vpp-p2mp-tunnel-sonic-adaptation)
-9. [Appendix A: File Change Summary](#appendix-a-file-change-summary)
-10. [Appendix B: VPP IPIP API Reference](#appendix-b-vpp-ipip-api-reference)
+9. [MP2MP Tunnel Terms (Subnet Decap)](#9-mp2mp-tunnel-terms-subnet-decap)
+10. [Appendix A: File Change Summary](#appendix-a-file-change-summary)
+11. [Appendix B: VPP IPIP API Reference](#appendix-b-vpp-ipip-api-reference)
 
 ---
 
@@ -20,6 +21,7 @@
 | Rev | Date | Author(s) | Changes |
 |-----|------|-----------|---------|
 |v0.1 | 04/12/2026 | Longxiang Lyu (lolv@microsoft.com) | Initial Draft |
+|v0.2 | 12/01/2026 | | MP2MP tunnel terms (subnet decap) |
 
 ---
 
@@ -37,13 +39,14 @@ This document describes the IPinIP (IPv4/IPv6) tunnel support for SONiC VPP.
 
 This HLD covers IPinIP tunnel support for the VPP dataplane in SONiC, including both **decapsulation** (P2MP/P2P) and **encapsulation** (P2P) paths.
 
-- **Decap**: Handles P2MP and P2P decap tunnels triggered by `SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY`, used by `TunnelDecapOrch` for features such as MuxCable/Dualtor.
+- **Decap**: Handles P2MP and P2P decap tunnels triggered by `SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY`, used by `TunnelDecapOrch` for features such as MuxCable/Dualtor, and MP2MP terms for subnet decap (`SUBNET_DECAP`, see [section 9](#9-mp2mp-tunnel-terms-subnet-decap)).
 - **Encap**: Handles P2P encap tunnels triggered by `SAI_NEXT_HOP_TYPE_TUNNEL_ENCAP` nexthops, used by `MuxOrch` for active-standby DualToR traffic steering.
 
 | Feature | Description | VPP Core Change | SAI VPP Change |
 |---|---|---|---|
 | IPinIP Decap (P2MP) | Decapsulate IPinIP packets matching a local DST IP and any SRC IP | Yes — P2MP lookup fix in `ipip4-input` | Yes |
 | IPinIP Decap (P2P) | Decapsulate IPinIP packets from a specific peer | None — native IPIP | Yes |
+| IPinIP Decap (MP2MP) | Decapsulate IPinIP packets whose outer DST and SRC fall in prefixes (subnet decap) | None — `sonic_ext` plugin subnet decap nodes | Yes |
 | IPinIP Encap (P2P) | Encapsulate packets and send through IPinIP tunnel | None — native IPIP | Yes |
 
 ---
@@ -131,9 +134,11 @@ SAI_OBJECT_TYPE_TUNNEL (metadata — defines TTL/DSCP/ECN modes)
 │
 └── SAI_OBJECT_TYPE_TUNNEL_TERM_TABLE_ENTRY (actionable — triggers decap)
     ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_VR_ID             = virtual router for overlay
-    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TYPE              = P2MP (any source) or P2P (specific peer)
-    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP            = our loopback IP (match outer dst)
-    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP            = remote peer IP (P2P only)
+    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TYPE              = P2MP (any source), P2P (specific peer) or MP2MP (prefixes)
+    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP            = our loopback IP (match outer dst); subnet for MP2MP
+    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP_MASK       = mask of DST_IP (MP2MP only)
+    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP            = remote peer IP (P2P); source subnet (MP2MP)
+    ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP_MASK       = mask of SRC_IP (MP2MP only)
     ├── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TUNNEL_TYPE       = SAI_TUNNEL_TYPE_IPINIP
     └── SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_ACTION_TUNNEL_ID  = reference to tunnel object above
 ```
@@ -186,8 +191,8 @@ The **tunnel encap nexthop** is the actionable object — routes pointing to thi
 ### TUNNEL_DECAP_TERM_TABLE
     ; Stores a list of decap terms.
     key                 = TUNNEL_DECAP_TERM_TABLE:tunnel_name:dst_ip    ; tunnel name:dst IP prefix as key
-    term_type   	      = "P2P"/"P2MP"                                  ; tunnel decap term type
-    src_ip              = source IP prefix                              ; present if term_type is "P2P"
+    term_type   	      = "P2P"/"P2MP"/"MP2MP"                          ; tunnel decap term type
+    src_ip              = source IP prefix                              ; present if term_type is "P2P" or "MP2MP"
     subnet_type         = "vlan"/"vip"                                  ; the subnet type of the dst IP prefix, present
                                                                         ; if this is a subnet decap term
 ```
@@ -213,6 +218,18 @@ After orchagent processes the APP_DB entries, the following objects appear in AS
  "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TUNNEL_TYPE"      = "SAI_TUNNEL_TYPE_IPINIP"
  "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_ACTION_TUNNEL_ID" = <tunnel OID>
  "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP"           = "10.1.0.32"
+```
+
+**MP2MP tunnel term entry** of subnet decap (a VLAN subnet, from the `SUBNET_DECAP` source prefix):
+```
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_VR_ID"           = <virtual router OID>
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TYPE"             = "SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_MP2MP"
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_TUNNEL_TYPE"      = "SAI_TUNNEL_TYPE_IPINIP"
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_ACTION_TUNNEL_ID" = <IPINIP_SUBNET tunnel OID>
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP"           = "192.168.0.0"
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_DST_IP_MASK"      = "255.255.248.0"
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP"           = "20.20.20.0"
+ "SAI_TUNNEL_TERM_TABLE_ENTRY_ATTR_SRC_IP_MASK"      = "255.255.255.0"
 ```
 
 ### 5.3 Encap — ASIC_DB State
@@ -538,6 +555,8 @@ sequenceDiagram
 
 **Note**: The `ENCAP_INNER_HASH` flag (0x20) is unconditionally added for all P2P tunnels (both decap P2P terms and encap nexthops). It causes VPP to hash on the inner 5-tuple for ECMP load balancing instead of the outer header.
 
+**Note**: VPP has no decap flag for the TTL or DSCP: a VPP decap leaves the inner TTL and DSCP as they are, the pipe model. The DECAP_TTL and DECAP_DSCP uniform rows above set encap flags, which only matter to a VPP tunnel an encap nexthop shares; an MP2MP term's subnet decap entry takes only `DECAP_COPY_ECN` (0x10) of the flags.
+
 ### 7.5 Tunnel Deduplication (Refcount)
 
 Both decap (`create_ipip_tunnel_term`) and encap (`ipip_encap_nexthop_action`) paths share a common `create_ipip_vpp_tunnel()` / `remove_ipip_vpp_tunnel()` pair that implements **refcount-based deduplication**.
@@ -768,6 +787,83 @@ flowchart TB
 
 ---
 
+## 9. MP2MP Tunnel Terms (Subnet Decap)
+
+### 9.1 Use Case
+
+With `SUBNET_DECAP|AZURE` enabled, `ipinip.json.j2` creates the decap tunnels
+`IPINIP_SUBNET` and `IPINIP_SUBNET_V6` (DSCP and TTL pipe, ECN
+`copy_from_outer`) and an MP2MP term for each VLAN subnet (`subnet_type`
+`vlan`); `RouteOrch` adds one for each VIP route learned within a VLAN subnet
+(`subnet_type` `vip`). A term decapsulates the IPinIP packets whose outer
+destination is in the subnet and whose outer source is in the `SUBNET_DECAP`
+`src_ip` (or `src_ip_v6`) prefix, which is not a local address: VPP's `ipip`
+plugin, which decapsulates only packets to a local address in `ipip4-input`
+behind `ip4-local`, cannot do it.
+
+### 9.2 Data Plane: `sonic_ext` Subnet Decap Nodes
+
+The `sonic_ext` plugin keeps the subnet decap entries, `{table, dst prefix, src
+prefix} -> {decap tunnel sw_if_index, decap flags}`, per address family, most
+specific dst first, then most specific src. Overlapping entries (a VIP /24
+within the VLAN /21) are allowed; the longest dst, then the longest src, wins.
+
+The feature nodes `sonic-ext-ip4-subnet-decap` and `sonic-ext-ip6-subnet-decap`
+run on the `ip4-unicast` / `ip6-unicast` arcs of every interface, after the ACL
+plugin's ingress feature and before `ip4-lookup` / `ip6-lookup`, while an entry
+exists:
+
+```mermaid
+flowchart LR
+  in["ip4-input (outer)"] --> acl["acl-plugin-in-ip4-fa"] --> sd{"sonic-ext-ip4-subnet-decap: protocol 4/41 and an entry matches?"}
+  sd -->|no| lookup["ip4-lookup (outer forwarded as transit)"]
+  sd -->|"outer fragment / bad inner"| drop["ip4-drop"]
+  sd -->|yes| decap["strip outer, copy ECN if flag, RX = decap tunnel"] --> inner["ip4-input / ip6-input (inner)"] --> lookup2["lookup in the decap tunnel's VRF"]
+```
+
+On a match the node strips the outer header, copies ECN from the outer header
+when the entry has `DECAP_COPY_ECN` (fixing the IPv4 checksum; the
+`tunnel_decap_fixup_*` helpers of `vnet/tunnel`), sets the RX interface to the
+decap tunnel, counts the packet on it and sends the inner packet to `ip4-input`
+or `ip6-input`. The inner TTL and DSCP are left as they are (pipe model). The
+decap tunnel has no address: each entry holds a refcounted IPv4 and IPv6
+enable on it so that `ip4-input` / `ip6-input` accept the inner packet.
+
+The entries come from the binary API `sonic_ext_subnet_decap.api`
+(`sonic_ext_subnet_decap_add_del`, `sonic_ext_subnet_decap_dump`), kept apart
+from the plugin's other APIs so that its CRC does not change theirs. It is
+gated by the `subnet-decap` feature toggle (`sonic-ext { subnet-decap off }`),
+on by default. Debug: `show sonic-ext subnet-decap`, and the CLI
+`sonic-ext subnet-decap [add|del] [table <id>] dst <prefix> src <prefix> via <tunnel> [decap-copy-ecn]`.
+
+### 9.3 SAI VPP
+
+`TunnelManagerIpIp::create_ipip_tunnel_term()` hands an MP2MP term to
+`create_ipip_subnet_decap_term()`:
+
+1. It checks DST_IP, DST_IP_MASK, SRC_IP and SRC_IP_MASK are present, the
+   masks are contiguous and all four are of one family.
+2. It takes a reference on the family's decap-only MP2P VPP tunnel, created
+   with destination `0.0.0.0` (`::`) and source `0.0.0.1` (`::1`); VPP
+   rejects a source equal to the destination. No packet is locally destined to
+   that source, so the tunnel shares no key with a P2MP term's tunnel and takes
+   no packet in `ipip4-input`. All the MP2MP terms of a family share it, in one
+   VRF.
+3. It adds the subnet decap entry with `vpp_sonic_ext_subnet_decap_add_del()`
+   and the term's tunnel's `DECAP_COPY_ECN` flag.
+
+Each step records its undo with `VppTransaction`, so a failed create leaves
+neither entry nor tunnel reference. Removal deletes the entry, then releases
+the tunnel; if the tunnel release fails, the entry is put back. Orchagent
+changes the source prefix by removing and re-adding the terms
+(`TunnelDecapOrch::setIpAttribute`), so terms take no SET.
+
+If VPP lacks the subnet decap API (an older VPP), SAIVPP logs a warning at
+connect, and an MP2MP term create returns `SAI_STATUS_NOT_SUPPORTED`; so does
+it with the `subnet-decap` feature off in `startup.conf`.
+
+---
+
 ## Appendix A: File Change Summary
 
 ### sonic-sairedis
@@ -780,7 +876,7 @@ flowchart TB
 | `vslib/vpp/TunnelManager.h` | Modify | Add `IpIpTunnelVPPData` class, `TunnelManagerIpIp` class with decap + encap methods |
 | `vslib/vpp/TunnelManager.cpp` | Modify | Implement decap (`create/remove_ipip_tunnel_term`), encap (`ipip_encap_nexthop_action`), `map_sai_to_vpp_flags()` |
 | `vslib/vpp/vppxlate/SaiVppXlate.h` | Modify | Add `vpp_ipip_tunnel_t`, `vpp_ipip_tunnel_add/del()`, `sw_interface_set_unnumbered()`, `vpp_sw_interface_find_by_ip()` |
-| `vslib/vpp/vppxlate/SaiVppXlate.c` | Modify | Implement VPP API wrappers for IPIP tunnel, unnumbered, and IP lookup |
+| `vslib/vpp/vppxlate/SaiVppXlate.c` | Modify | Implement VPP API wrappers for IPIP tunnel, unnumbered, and IP lookup; `vpp_sonic_ext_subnet_decap_add_del()` for MP2MP terms |
 
 ### sonic-platform-vpp
 
@@ -788,6 +884,8 @@ flowchart TB
 |---|---|---|
 | `vppbld/patches/0008-ipip-fix-P2MP-tunnel-lookup.patch` | **New** | Fix VPP P2MP tunnel lookup order in `ipip4-input` node |
 | `vppbld/patches/series` | Modify | Add patch to quilt series |
+| `vppbld/plugins/src/sonic_ext/subnet_decap.{c,h}`, `subnet_decap_node.c`, `subnet_decap_api.c`, `sonic_ext_subnet_decap.api` | **New** | Subnet decap entries, feature nodes and API (MP2MP terms) |
+| `vppbld/plugins/tests/sonic_ext/test_sonic_ext_subnet_decap.py` | **New** | VPP tests of the subnet decap nodes |
 | `docs/HLD/vpp-ipiptunnel.md` | **New** | This document |
 
 ---
