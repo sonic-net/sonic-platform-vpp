@@ -46,6 +46,7 @@ add_vpp_plugin(sonic_ext
   ip6_loopback_node.c
   tunnel_encap_ttl_node.c
   tunnel_api.c
+  ingress_mtu_node.c
   trim_admission_node.c
   trim_api.c
   trim_cli.c
