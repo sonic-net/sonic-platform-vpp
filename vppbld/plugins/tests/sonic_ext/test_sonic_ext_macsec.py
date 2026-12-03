@@ -37,6 +37,8 @@ CS_GCM_AES_XPN_128 = 2
 CS_GCM_AES_XPN_256 = 3
 DIR_EGRESS = 0
 DIR_INGRESS = 1
+# VNET_API_ERROR_UNIMPLEMENTED -- vnet/error.h.
+UNIMPLEMENTED = -9
 # Explicit-SCI SecTAG (16) + ICV (16).
 MACSEC_OVERHEAD_SCI = 32
 
@@ -487,6 +489,19 @@ class TestSonicExtMacsec(SonicExtMacsecBase):
                 ssci=0,
                 xpn_en=1,
                 init_xpn=1,
+                is_add=True,
+            )
+
+    def test_rejects_integrity_only(self):
+        """encrypt=0 (integrity-only) is not implemented"""
+        with self.vapi.assert_known_api_retval(retvals=[UNIMPLEMENTED]):
+            self.vapi.sonic_ext_macsec_port_add_del(
+                sw_if_index=self.pg1.sw_if_index,
+                direction=DIR_EGRESS,
+                encrypt=0,
+                send_sci=1,
+                replay_protect=0,
+                replay_window=0,
                 is_add=True,
             )
 

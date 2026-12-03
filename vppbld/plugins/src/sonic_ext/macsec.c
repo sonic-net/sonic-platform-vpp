@@ -527,6 +527,10 @@ sonic_ext_macsec_port_add_del (u32 sw_if_index, u8 direction, u8 encrypt,
 
   if (is_add)
     {
+      /* Integrity-only (E=0,C=1) is not implemented; datapath always E=C=1. */
+      if (!encrypt)
+	return VNET_API_ERROR_UNIMPLEMENTED;
+
       port = sonic_ext_macsec_port_get_or_create (sw_if_index, direction);
       port->sw_if_index = sw_if_index;
       port->direction = direction;

@@ -24,7 +24,7 @@ import "vnet/interface_types.api";
 /** \brief Create or destroy a MACsec SecY on one (port, direction).
     @param sw_if_index - interface to protect
     @param direction - 0 egress, 1 ingress
-    @param encrypt - 1 => confidentiality; stored, datapath currently always sets E=C=1
+    @param encrypt - 1 => confidentiality (E=C=1); 0 is unimplemented and returns UNIMPLEMENTED
     @param send_sci - 1 => include SCI in the SecTAG
     @param replay_protect - 1 => drop late/duplicate XPNs on ingress
     @param replay_window - sliding window size in packets; 0 = strict increase
