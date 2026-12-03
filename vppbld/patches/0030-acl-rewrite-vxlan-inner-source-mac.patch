@@ -1,0 +1,549 @@
+diff --git a/src/plugins/acl/acl.c b/src/plugins/acl/acl.c
+index b00fd8eefd632564209104a2f0dd4d593710faa6..8faec979f1ee8c63e9d4e65f43eaa96d797725a7 100644
+--- a/src/plugins/acl/acl.c
++++ b/src/plugins/acl/acl.c
+@@ -363,6 +363,17 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+       if ((ntohs (rules[i].outer_vlan_id) |
+            ntohs (rules[i].outer_vlan_id_mask)) & ~0xfff)
+         return VNET_API_ERROR_INVALID_VALUE;
++      if (rules[i].is_permit > ACL_ACTION_SET_INNER_SRC_MAC)
++        return VNET_API_ERROR_INVALID_VALUE;
++      if (rules[i].is_permit == ACL_ACTION_SET_INNER_SRC_MAC &&
++          (((ntohl (rules[i].tunnel_vni) | ntohl (rules[i].tunnel_vni_mask)) &
++            ~ACL_VXLAN_VNI_MASK) ||
++           rules[i].proto || rules[i].srcport_or_icmptype_first ||
++           rules[i].srcport_or_icmptype_last ||
++           rules[i].dstport_or_icmpcode_first ||
++           rules[i].dstport_or_icmpcode_last || rules[i].in_sw_if_index ||
++           rules[i].tcp_flags_mask || rules[i].outer_vlan_id_mask))
++        return VNET_API_ERROR_UNSUPPORTED;
+       if (rules[i].is_permit == 3 &&
+ 	  ((ntohl (rules[i].mirror_action) >> ACL_MIRROR_FLAGS_SHIFT) &
+ 	   ~ACL_MIRROR_F_DEFERRED))
+@@ -414,15 +425,22 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+ 	(rules[i].is_permit == 3) ? ntohl (rules[i].mirror_action) : 0;
+       r->outer_vlan_id_mask = ntohs (rules[i].outer_vlan_id_mask);
+       r->outer_vlan_id = ntohs (rules[i].outer_vlan_id) & r->outer_vlan_id_mask;
++      if (r->is_permit == ACL_ACTION_SET_INNER_SRC_MAC)
++        {
++          r->tunnel_vni_mask = ntohl (rules[i].tunnel_vni_mask);
++          r->tunnel_vni = ntohl (rules[i].tunnel_vni) & r->tunnel_vni_mask;
++          clib_memcpy_fast (r->inner_src_mac, rules[i].inner_src_mac,
++                            sizeof (r->inner_src_mac));
++        }
+     }
+ 
+-  /* Session keys omit VLAN metadata. Refuse reflect+VLAN combinations
++  /* Session keys omit VLAN and VXLAN inner metadata. Refuse combinations with reflect
+    * within this ACL and every context affected by a replacement, before
+    * freeing the old rules or changing any live policy. */
+   u32 *one_acl = 0;
+   vec_add1 (one_acl, *acl_list_index);
+-  int conflict = acl_check_vlan_reflect_conflict (am, one_acl,
+-    *acl_list_index, acl_new_rules, 0, 0);
++  int conflict = acl_validate_lookup_context (am, one_acl,
++    *acl_list_index, acl_new_rules, 0, 0, 0);
+   vec_free (one_acl);
+   if (!conflict && *acl_list_index < vec_len (am->lc_index_vec_by_acl))
+     {
+@@ -431,8 +449,8 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+         {
+           acl_lookup_context_t *ctx =
+             pool_elt_at_index (am->acl_lookup_contexts, *lc_index);
+-          conflict = acl_check_vlan_reflect_conflict (am, ctx->acl_indices,
+-            *acl_list_index, acl_new_rules, 0, 0);
++          conflict = acl_validate_lookup_context (am, ctx->acl_indices,
++            *acl_list_index, acl_new_rules, 0, 0, 0);
+           if (conflict)
+             break;
+         }
+@@ -709,7 +727,7 @@ acl_interface_set_inout_acl_list (acl_main_t * am, u32 sw_if_index,
+     seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
+   }
+ 
+-  rv = acl_check_vlan_reflect_conflict (am, vec_acl_list_index, ~0, 0, 0, 0);
++  rv = acl_validate_lookup_context (am, vec_acl_list_index, ~0, 0, 0, 0, 0);
+   if (rv)
+     goto done;
+ 
+@@ -1950,9 +1968,9 @@ static void
+ 
+ 
+           /* Validate both directions before either binding is mutated. */
+-          rv = acl_check_vlan_reflect_conflict (am, out_acl_vec, ~0, 0, 0, 0);
++          rv = acl_validate_lookup_context (am, out_acl_vec, ~0, 0, 0, 0, 0);
+           if (!rv)
+-            rv = acl_check_vlan_reflect_conflict (am, in_acl_vec, ~0, 0, 0, 0);
++            rv = acl_validate_lookup_context (am, in_acl_vec, ~0, 0, 0, 0, 0);
+           if (!rv)
+             {
+ 	  rv =
+@@ -1991,6 +2009,10 @@ copy_acl_rule_to_api_rule (vl_api_acl_rule_t * api_rule, acl_rule_t * r)
+   api_rule->in_sw_if_index = htonl (r->in_sw_if_index);
+   api_rule->outer_vlan_id = htons (r->outer_vlan_id);
+   api_rule->outer_vlan_id_mask = htons (r->outer_vlan_id_mask);
++  api_rule->tunnel_vni = htonl (r->tunnel_vni);
++  api_rule->tunnel_vni_mask = htonl (r->tunnel_vni_mask);
++  clib_memcpy_fast (api_rule->inner_src_mac, r->inner_src_mac,
++                    sizeof (r->inner_src_mac));
+ }
+ 
+ static void
+diff --git a/src/plugins/acl/acl.h b/src/plugins/acl/acl.h
+index b723bfeb38e07d3a17815f4d07a72e15ec23ef58..538f74b3fb0970f8680d5cc8589ef438dcf82fea 100644
+--- a/src/plugins/acl/acl.h
++++ b/src/plugins/acl/acl.h
+@@ -386,11 +386,12 @@ extern acl_main_t acl_main;
+ 
+ /* Validate before mutating either an ACL or a binding. Replacing rules
+  * are supplied only while validating an ACL replacement. */
+-int acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+-                                   u32 replacing_index,
+-                                   acl_rule_t *replacing_rules,
+-                                   u8 *has_outer_vlan_rules,
+-                                   u8 *has_in_ports_rules);
++int acl_validate_lookup_context (acl_main_t *am, u32 *acl_indices,
++                                 u32 replacing_index,
++                                 acl_rule_t *replacing_rules,
++                                 u8 *has_outer_vlan_rules,
++                                 u8 *has_in_ports_rules,
++                                 u8 *has_vxlan_rules);
+ 
+ typedef enum {
+   ACL_FA_REQ_SESS_RESCHEDULE = 0,
+diff --git a/src/plugins/acl/acl_types.api b/src/plugins/acl/acl_types.api
+index 7b52c80e27f877dca240a270db7ace59d147a956..8a24b628eaae6a9eea155c38ecc0b160afe31124 100644
+--- a/src/plugins/acl/acl_types.api
++++ b/src/plugins/acl/acl_types.api
+@@ -25,6 +25,7 @@ enum acl_action : u8
+   ACL_ACTION_API_PERMIT = 1,
+   ACL_ACTION_API_PERMIT_REFLECT = 2,
+   ACL_ACTION_API_PERMIT_MIRROR = 3,
++  ACL_ACTION_API_SET_INNER_SRC_MAC = 4,
+ };
+ 
+ /** \brief Access List Rule entry
+@@ -101,6 +102,14 @@ typedef acl_rule
+  */
+   u16 outer_vlan_id;
+   u16 outer_vlan_id_mask;
++/*
++ * SET_INNER_SRC_MAC is an egress VXLAN action. For these rules src_prefix
++ * and dst_prefix apply to the inner IP header; zero VNI mask matches any VNI.
++ * Transport ports, protocol, and ingress interface qualifiers are unsupported.
++ */
++  u32 tunnel_vni;
++  u32 tunnel_vni_mask;
++  vl_api_mac_address_t inner_src_mac;
+ };
+ 
+ 
+diff --git a/src/plugins/acl/dataplane_node.c b/src/plugins/acl/dataplane_node.c
+index 6266718bd73b361582ed0fd97b68b3e3f8149515..2111023dd822582f8f38057a0d59d63d438a19bf 100644
+--- a/src/plugins/acl/dataplane_node.c
++++ b/src/plugins/acl/dataplane_node.c
+@@ -19,6 +19,7 @@
+ #include <plugins/acl/lookup_context.h>
+ #include <plugins/acl/public_inlines.h>
+ #include <plugins/acl/session_inlines.h>
++#include <plugins/acl/vxlan_rewrite.h>
+ 
+ #include <vppinfra/bihash_40_8.h>
+ #include <vppinfra/bihash_template.h>
+@@ -382,11 +383,11 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+       lc_index0 = is_input ?
+         am->input_lc_index_by_sw_if_index[sw_if_index[0]] :
+         am->output_lc_index_by_sw_if_index[sw_if_index[0]];
+-      /* Existing sessions may predate the addition of a VLAN qualifier.
+-       * VLAN-sensitive contexts cannot reflect, and must always classify
+-       * the packet rather than trust a VLAN-blind cached session. */
++      const acl_lookup_context_t *ctx = &am->acl_lookup_contexts[lc_index0];
++      /* Existing sessions may predate the addition of an inner or VLAN
++       * qualifier. Session keys carry neither of those fields. */
+       int use_cached_session = with_stateful_datapath &&
+-        !am->acl_lookup_contexts[lc_index0].has_outer_vlan_rules;
++        !ctx->has_outer_vlan_rules && !ctx->has_vxlan_rules;
+ 
+       next[0] = 0;		/* drop by default */
+ 
+@@ -482,7 +483,35 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+ 							     &match_acl_in_index,
+ 							     &match_rule_index,
+ 							     &trace_bitmap);
+-	      if (PREDICT_FALSE
++	      if (PREDICT_FALSE (!is_input && ctx->has_vxlan_rules))
++        {
++          fa_5tuple_t inner_tuple = { 0 };
++          udp_header_t *udp;
++          ethernet_header_t *inner;
++          u32 acl_pos, acl_index, rule_index, inner_trace = 0;
++          u8 inner_action;
++          if (acl_vxlan_inner_tuple (vm, b[0], is_ip6, is_l2_path,
++                                     &inner_tuple, &udp, &inner) &&
++              acl_plugin_match_5tuple_inline (
++                am, lc_index0, (fa_5tuple_opaque_t *) &inner_tuple,
++                inner_tuple.pkt.is_ip6, &inner_action, &acl_pos, &acl_index,
++                &rule_index, &inner_trace) &&
++              inner_action == ACL_ACTION_SET_INNER_SRC_MAC &&
++              (!is_match || acl_pos < match_acl_pos ||
++               (acl_pos == match_acl_pos && rule_index < match_rule_index)))
++            {
++              const acl_rule_t *rule = &am->acls[acl_index].rules[rule_index];
++              acl_vxlan_rewrite_inner_src_mac (b[0], udp, inner,
++                                              rule->inner_src_mac);
++              is_match = 1;
++              action = 1;
++              match_acl_pos = acl_pos;
++              match_acl_in_index = acl_index;
++              match_rule_index = rule_index;
++              trace_bitmap |= inner_trace;
++            }
++        }
++      if (PREDICT_FALSE
+ 		  (is_match && am->interface_acl_counters_enabled))
+ 		{
+ 		  u32 buf_len = vlib_buffer_length_in_chain (vm, b[0]);
+diff --git a/src/plugins/acl/fa_node.h b/src/plugins/acl/fa_node.h
+index 2ef78ceaacb53320a395d85f23ce3cdd6c3c4ed2..121c5a0b05a3985cdce4581c2b8ca5571152a23d 100644
+--- a/src/plugins/acl/fa_node.h
++++ b/src/plugins/acl/fa_node.h
+@@ -42,7 +42,8 @@ typedef union {
+     u8 is_ip6:1;
+     u8 outer_vlan_valid:1;
+     u8 is_bridged_subif:1;
+-    u8 flags_reserved:2;
++    u8 is_vxlan_inner:1;
++    u8 flags_reserved:1;
+   };
+ } fa_packet_info_t;
+ 
+diff --git a/src/plugins/acl/hash_lookup.c b/src/plugins/acl/hash_lookup.c
+index 2b388fd50473a56ecaa903efb5e15a9c56329c3c..d8b526b83f5bcd093a261d30d39764ee6680b797 100644
+--- a/src/plugins/acl/hash_lookup.c
++++ b/src/plugins/acl/hash_lookup.c
+@@ -971,6 +971,17 @@ make_mask_and_match_from_rule(fa_5tuple_t *mask, acl_rule_t *r, hash_ace_info_t
+ 
+   mask->pkt.is_ip6 = 1;
+   hi->match.pkt.is_ip6 = r->is_ipv6;
++  mask->pkt.is_vxlan_inner = 1;
++  if (r->is_permit == ACL_ACTION_SET_INNER_SRC_MAC)
++    {
++      /* The VXLAN tuple uses the port slots for the VNI. Its address
++       * slots carry the inner IPs, so the normal prefix hash can be reused. */
++      hi->match.pkt.is_vxlan_inner = 1;
++      mask->l4.port[0] = r->tunnel_vni_mask;
++      mask->l4.port[1] = r->tunnel_vni_mask >> 16;
++      hi->match.l4.port[0] = r->tunnel_vni;
++      hi->match.l4.port[1] = r->tunnel_vni >> 16;
++    }
+ 
+   /* The fixed-size tuple has no independent 12-bit VLAN key field.
+    * VLAN-qualified rules deliberately share the ordinary IP/L4 key;
+@@ -1074,7 +1085,7 @@ void hash_acl_add(acl_main_t *am, int acl_index)
+     ace_info.ace_index = i;
+ 
+     make_mask_and_match_from_rule(&mask, &acl_rules[i], &ace_info);
+-    mask.pkt.flags_reserved = 0b000;
++    mask.pkt.flags_reserved = 0;
+     ace_info.base_mask_type_index = assign_mask_type_index(am, &mask);
+     /* assign the mask type index for matching itself */
+     ace_info.match.pkt.mask_type_index_lsb = ace_info.base_mask_type_index;
+diff --git a/src/plugins/acl/lookup_context.c b/src/plugins/acl/lookup_context.c
+index 6fe60425a376738413778a14b4aa6798bbd6081b..47fb47107e17c8e48197e2e706401465d95970c3 100644
+--- a/src/plugins/acl/lookup_context.c
++++ b/src/plugins/acl/lookup_context.c
+@@ -106,6 +106,7 @@ static int acl_plugin_get_lookup_context_index (u32 acl_user_id, u32 val1, u32 v
+   acontext->user_val2 = val2;
+   acontext->has_outer_vlan_rules = 0;
+   acontext->has_in_ports_rules = 0;
++  acontext->has_vxlan_rules = 0;
+ 
+   u32 new_context_id = acontext - am->acl_lookup_contexts;
+   vec_add1(am->acl_users[acl_user_id].lookup_contexts, new_context_id);
+@@ -206,13 +207,14 @@ static void acl_plugin_put_lookup_context_index (u32 lc_index)
+  * Any existing list will be overwritten. acl_list is a vector.
+  */
+ int
+-acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+-                               u32 replacing_index,
+-                               acl_rule_t *replacing_rules,
+-                               u8 *has_outer_vlan_rules,
+-                               u8 *has_in_ports_rules)
++acl_validate_lookup_context (acl_main_t *am, u32 *acl_indices,
++                             u32 replacing_index,
++                             acl_rule_t *replacing_rules,
++                             u8 *has_outer_vlan_rules,
++                             u8 *has_in_ports_rules,
++                             u8 *has_vxlan_rules)
+ {
+-  u8 has_vlan = 0, has_reflect = 0, has_in_ports = 0;
++  u8 has_vlan = 0, has_vxlan = 0, has_reflect = 0, has_in_ports = 0;
+   u32 *acl_index;
+   vec_foreach (acl_index, acl_indices)
+     {
+@@ -225,6 +227,7 @@ acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+       vec_foreach (r, rules)
+         {
+           has_vlan |= r->outer_vlan_id_mask != 0;
++          has_vxlan |= r->is_permit == ACL_ACTION_SET_INNER_SRC_MAC;
+           has_reflect |= r->is_permit == 2;
+           has_in_ports |= r->in_sw_if_index != 0;
+         }
+@@ -233,7 +236,9 @@ acl_check_vlan_reflect_conflict (acl_main_t *am, u32 *acl_indices,
+     *has_outer_vlan_rules = has_vlan;
+   if (has_in_ports_rules)
+     *has_in_ports_rules = has_in_ports;
+-  return has_vlan && has_reflect ? VNET_API_ERROR_UNSUPPORTED : 0;
++  if (has_vxlan_rules)
++    *has_vxlan_rules = has_vxlan;
++  return (has_vlan || has_vxlan) && has_reflect ? VNET_API_ERROR_UNSUPPORTED : 0;
+ }
+ 
+ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+@@ -273,10 +278,10 @@ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+     seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
+   }
+ 
+-  u8 has_outer_vlan_rules = 0, has_in_ports_rules = 0;
+-  rv = acl_check_vlan_reflect_conflict (am, acl_list, ~0, 0,
+-                                      &has_outer_vlan_rules,
+-                                      &has_in_ports_rules);
++  u8 has_outer_vlan_rules = 0, has_in_ports_rules = 0, has_vxlan_rules = 0;
++  rv = acl_validate_lookup_context (am, acl_list, ~0, 0,
++                                    &has_outer_vlan_rules, &has_in_ports_rules,
++                                    &has_vxlan_rules);
+   if (rv)
+     goto done;
+ 
+@@ -285,6 +290,7 @@ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+   acontext->acl_indices = vec_dup(acl_list);
+   acontext->has_outer_vlan_rules = has_outer_vlan_rules;
+   acontext->has_in_ports_rules = has_in_ports_rules;
++  acontext->has_vxlan_rules = has_vxlan_rules;
+ 
+   unapply_acl_vec(lc_index, old_acl_vector);
+   unlock_acl_vec(lc_index, old_acl_vector);
+@@ -309,9 +315,10 @@ void acl_plugin_lookup_context_notify_acl_change(u32 acl_num)
+         {
+           acl_lookup_context_t *ctx =
+             pool_elt_at_index (am->acl_lookup_contexts, *lc_index);
+-          acl_check_vlan_reflect_conflict (am, ctx->acl_indices, ~0, 0,
+-                                         &ctx->has_outer_vlan_rules,
+-                                         &ctx->has_in_ports_rules);
++          acl_validate_lookup_context (am, ctx->acl_indices, ~0, 0,
++                                       &ctx->has_outer_vlan_rules,
++                                       &ctx->has_in_ports_rules,
++                                       &ctx->has_vxlan_rules);
+         }
+     }
+   if (acl_plugin_acl_exists(acl_num)) {
+diff --git a/src/plugins/acl/lookup_context.h b/src/plugins/acl/lookup_context.h
+index 322f483c5c83f82ed001f7f4dd883a1f834dd91b..7c49fa01728d587a1cbde4a1b37f2239936a4093 100644
+--- a/src/plugins/acl/lookup_context.h
++++ b/src/plugins/acl/lookup_context.h
+@@ -30,6 +30,7 @@ typedef struct {
+   u8 has_outer_vlan_rules;
+   /* Only ingress IN_PORTS needs a bridged child's parent identity. */
+   u8 has_in_ports_rules;
++  u8 has_vxlan_rules;
+ } acl_lookup_context_t;
+ 
+ void acl_plugin_lookup_context_notify_acl_change(u32 acl_num);
+diff --git a/src/plugins/acl/public_inlines.h b/src/plugins/acl/public_inlines.h
+index 90ee553cbc05262b0f93c8d507cf3bd92e77b13c..b615e883021d67e51b018bcd2de0e545e120d149 100644
+--- a/src/plugins/acl/public_inlines.h
++++ b/src/plugins/acl/public_inlines.h
+@@ -289,6 +289,18 @@ fa_acl_match_port (u16 port, u16 port_first, u16 port_last, int is_ip6)
+   return ((port >= port_first) && (port <= port_last));
+ }
+ 
++always_inline int
++acl_match_vxlan_tuple (const acl_rule_t *r, const fa_5tuple_t *tuple)
++{
++  if (r->is_permit != ACL_ACTION_SET_INNER_SRC_MAC)
++    return !tuple->pkt.is_vxlan_inner;
++  if (!tuple->pkt.is_vxlan_inner)
++    return 0;
++
++  u32 vni = tuple->l4.port[0] | ((u32) tuple->l4.port[1] << 16);
++  return (vni & r->tunnel_vni_mask) == r->tunnel_vni;
++}
++
+ always_inline int
+ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tuple,
+ 		  int is_ip6, u8 * r_action, u32 * r_acl_match_p,
+@@ -311,7 +323,7 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
+   for (i = 0; i < vec_len(acl_rules); i++)
+     {
+       r = &acl_rules[i];
+-      if (is_ip6 != r->is_ipv6)
++      if (is_ip6 != r->is_ipv6 || !acl_match_vxlan_tuple (r, pkt_5tuple))
+ 	{
+ 	  continue;
+ 	}
+@@ -491,7 +503,7 @@ match_portranges(acl_main_t *am, fa_5tuple_t *match, u32 index)
+ always_inline int
+ single_rule_match_5tuple (acl_rule_t * r, int is_ip6, fa_5tuple_t * pkt_5tuple)
+ {
+-  if (is_ip6 != r->is_ipv6)
++  if (is_ip6 != r->is_ipv6 || !acl_match_vxlan_tuple (r, pkt_5tuple))
+     {
+       return 0;
+     }
+diff --git a/src/plugins/acl/types.h b/src/plugins/acl/types.h
+index 2db3d6800dfed1f0832761e50803ff5b7bbae5b7..1d72a0d002c53b4275720bc2fdc7b3526c0dbaaf 100644
+--- a/src/plugins/acl/types.h
++++ b/src/plugins/acl/types.h
+@@ -14,6 +14,8 @@
+ #define ACL_MIRROR_SW_IF_INDEX_MASK 0x0fffffffU
+ #define ACL_MIRROR_FLAGS_SHIFT 28
+ #define ACL_MIRROR_F_DEFERRED (1U << 0)
++#define ACL_ACTION_SET_INNER_SRC_MAC 4
++#define ACL_VXLAN_VNI_MASK 0xffffffU
+ 
+ typedef struct
+ {
+@@ -36,6 +38,9 @@ typedef struct
+   u32 mirror_action;
+   u16 outer_vlan_id;
+   u16 outer_vlan_id_mask;
++  u32 tunnel_vni;
++  u32 tunnel_vni_mask;
++  u8 inner_src_mac[6];
+ } acl_rule_t;
+ 
+ 
+diff --git a/src/plugins/acl/vxlan_rewrite.h b/src/plugins/acl/vxlan_rewrite.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..236e1f24ba07cd83cddba476439ff9a843f26aac
+--- /dev/null
++++ b/src/plugins/acl/vxlan_rewrite.h
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++#ifndef included_acl_vxlan_rewrite_h
++#define included_acl_vxlan_rewrite_h
++
++#include <vnet/udp/udp.h>
++
++/* Only registered VXLAN listeners qualify, including non-default UDP ports.
++ * The physical egress ACL runs after the outer IP rewrite. */
++static_always_inline int
++acl_vxlan_inner_tuple (vlib_main_t *vm, vlib_buffer_t *b, int is_ip6,
++                       int is_l2_path, fa_5tuple_t *tuple,
++                       udp_header_t **udp, ethernet_header_t **inner)
++{
++  const u8 vxlan_header_size = 8;
++  u32 offset = is_l2_path ? ethernet_buffer_header_size (b) :
++                           vnet_buffer (b)->ip.save_rewrite_length;
++  u32 length = b->current_length;
++  u8 *data = vlib_buffer_get_current (b);
++  u32 header_size = is_ip6 ? sizeof (ip6_header_t) : sizeof (ip4_header_t);
++  if (offset + header_size > length)
++    return 0;
++
++  u32 payload_size;
++  if (is_ip6)
++    {
++      ip6_header_t *ip = (void *) (data + offset);
++      if (ip->protocol != IP_PROTOCOL_UDP)
++        return 0;
++      payload_size = clib_net_to_host_u16 (ip->payload_length);
++    }
++  else
++    {
++      ip4_header_t *ip = (void *) (data + offset);
++      if (ip->protocol != IP_PROTOCOL_UDP || ip4_is_fragment (ip))
++        return 0;
++      header_size = ip4_header_bytes (ip);
++      u32 ip_size = clib_net_to_host_u16 (ip->length);
++      if (header_size < sizeof (*ip) || header_size > ip_size)
++        return 0;
++      payload_size = ip_size - header_size;
++    }
++
++  offset += header_size;
++  if (offset + sizeof (**udp) > length)
++    return 0;
++
++  *udp = (void *) (data + offset);
++  u32 udp_length = clib_net_to_host_u16 ((*udp)->length);
++  const u32 headers = sizeof (**udp) + vxlan_header_size + sizeof (**inner);
++  if (udp_length < headers || udp_length > payload_size ||
++      offset + headers > length)
++    return 0;
++
++  u16 dst_port = clib_net_to_host_u16 ((*udp)->dst_port);
++  if (!udp_is_valid_dst_port (dst_port, !is_ip6))
++    return 0;
++  const udp_dst_port_info_t *port =
++    udp_get_dst_port_info (&udp_main, dst_port, !is_ip6);
++  const char *input_node = is_ip6 ? "vxlan6-input" : "vxlan4-input";
++  if (!port ||
++      strcmp ((char *) vlib_get_node (vm, port->node_index)->name, input_node))
++    return 0;
++
++  length = clib_min (length, offset + udp_length);
++  u8 *vxlan = data + offset + sizeof (**udp);
++  if (vxlan[0] != 0x08) /* VXLAN I flag. */
++    return 0;
++
++  u32 vni = ((u32) vxlan[4] << 16) | ((u32) vxlan[5] << 8) | vxlan[6];
++  *inner = (void *) (vxlan + vxlan_header_size);
++  offset += headers;
++  u16 type = clib_net_to_host_u16 ((*inner)->type);
++  while (ethernet_frame_is_tagged (type))
++    {
++      if (offset + sizeof (ethernet_vlan_header_t) > length)
++        return 0;
++      const ethernet_vlan_header_t *tag = (void *) (data + offset);
++      type = clib_net_to_host_u16 (tag->type);
++      offset += sizeof (*tag);
++    }
++
++  if (type == ETHERNET_TYPE_IP4 && offset + sizeof (ip4_header_t) <= length)
++    {
++      const ip4_header_t *ip = (void *) (data + offset);
++      tuple->ip4_addr[0] = ip->src_address;
++      tuple->ip4_addr[1] = ip->dst_address;
++    }
++  else if (type == ETHERNET_TYPE_IP6 &&
++           offset + sizeof (ip6_header_t) <= length)
++    {
++      const ip6_header_t *ip = (void *) (data + offset);
++      tuple->ip6_addr[0] = ip->src_address;
++      tuple->ip6_addr[1] = ip->dst_address;
++      tuple->pkt.is_ip6 = 1;
++    }
++  else
++    return 0;
++
++  tuple->pkt.is_vxlan_inner = 1;
++  tuple->l4.port[0] = vni;
++  tuple->l4.port[1] = vni >> 16;
++  return 1;
++}
++
++static_always_inline void
++acl_vxlan_rewrite_inner_src_mac (vlib_buffer_t *b, udp_header_t *udp,
++                                ethernet_header_t *inner, const u8 *mac)
++{
++  /* UDP checksum offload picks up the replacement MAC from the packet.
++   * Otherwise update an existing checksum without walking the payload. */
++  if (udp->checksum &&
++      !((b->flags & VNET_BUFFER_F_OFFLOAD) &&
++        (vnet_buffer (b)->oflags & VNET_BUFFER_OFFLOAD_F_OUTER_UDP_CKSUM)))
++    {
++      ip_csum_t sum = udp->checksum;
++      for (u32 i = 0; i < sizeof (inner->src_address); i += sizeof (u16))
++        {
++          u16 old = clib_mem_unaligned (inner->src_address + i, u16);
++          u16 replacement = clib_mem_unaligned (mac + i, u16);
++          sum = ip_csum_update_inline (sum, old, replacement, 0, sizeof (u16));
++        }
++      u16 checksum = ip_csum_fold (sum);
++      udp->checksum = checksum ? checksum : 0xffff;
++    }
++  clib_memcpy_fast (inner->src_address, mac, sizeof (inner->src_address));
++}
++
++#endif
