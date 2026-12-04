@@ -128,3 +128,6 @@
 0028-sflow-switch-wide-drop-monitoring-for-sonic.patch
 # Publish the front-panel TAP after its cold-start MTU and admin state are set.
 0029-linux-cp-publish-initially-down-taps-after-setup.patch
+# 30. Egress ACLs can match VXLAN inner IP prefixes and VNI and rewrite the
+#     inner source MAC. Rule order, counters and UDP checksums are preserved.
+0030-acl-rewrite-vxlan-inner-source-mac.patch
