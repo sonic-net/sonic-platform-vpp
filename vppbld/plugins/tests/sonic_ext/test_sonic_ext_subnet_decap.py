@@ -23,7 +23,7 @@ from vpp_papi import VppEnum
 
 from scapy.layers.l2 import Ether
 from scapy.layers.inet import IP, UDP
-from scapy.layers.inet6 import IPv6
+from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
 
 # A burst reaches the subnet-decap node in one frame.
 N_PKTS = 67
@@ -376,6 +376,34 @@ class TestSonicExtSubnetDecap(SonicExtSubnetDecapBase):
         )
         self.assertEqual(self.err("ip4", "outer fragment, dropped"), before + N_PKTS)
 
+    def test_outer_fragment6(self):
+        """an outer IPv6 fragment, first or not, is dropped"""
+        self.add_entry(self.subnet6, SRC6)
+        first = self.o6(
+            SRC6_IN,
+            self.host6,
+            IPv6ExtHdrFragment(nh=4, m=1, offset=0, id=1) / self.inner4(),
+        )
+        later = self.o6(
+            SRC6_IN,
+            self.host6,
+            IPv6ExtHdrFragment(nh=41, m=0, offset=8, id=2) / (b"\xa5" * 64),
+        )
+        before = self.err("ip6", "outer fragment, dropped")
+        self.send_and_assert_no_replies(self.pg0, N_PKTS * [first] + N_PKTS * [later])
+        self.assertEqual(
+            self.err("ip6", "outer fragment, dropped"), before + 2 * N_PKTS
+        )
+
+        self.expect_routed6(
+            self.o6(
+                SRC6_OUT,
+                self.host6,
+                IPv6ExtHdrFragment(nh=41, m=1, id=3) / self.inner6(),
+            ),
+            self.pg2,
+        )
+
     def test_bad_inner(self):
         """an inner header of the wrong IP version is dropped"""
         self.add_entry(self.subnet4, SRC4)
@@ -389,6 +417,68 @@ class TestSonicExtSubnetDecap(SonicExtSubnetDecapBase):
         self.assertEqual(
             self.err("ip4", "bad inner header, dropped"), before + N_PKTS
         )
+
+    def test_ip_not_enabled(self):
+        """IP-in-IP on an interface without IP enabled is dropped, not decapsulated"""
+        self.add_entry(self.subnet4, SRC4)
+        self.add_entry(self.subnet6, SRC6)
+        decapped4 = self.err("ip4", "decapsulated")
+        decapped6 = self.err("ip6", "decapsulated")
+        self.pg0.unconfig_ip4()
+        self.pg0.unconfig_ip6()
+        try:
+            self.send_and_assert_no_replies(
+                self.pg0,
+                N_PKTS * [self.o4(SRC4_IN, self.host4_hi, self.inner4())]
+                + N_PKTS * [self.o6(SRC6_IN, self.host6, self.inner6())],
+            )
+        finally:
+            self.pg0.config_ip4()
+            self.pg0.config_ip6()
+        self.assertEqual(self.err("ip4", "decapsulated"), decapped4)
+        self.assertEqual(self.err("ip6", "decapsulated"), decapped6)
+
+    def test_inner_past_outer(self):
+        """an inner packet running past the outer one is dropped"""
+        self.add_entry(self.subnet4, SRC4)
+        inner = self.inner4()
+        pkt = (
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / IP(src=SRC4_IN, dst=self.host4_hi, ttl=64, proto=4, len=20 + 40)
+            / inner
+        )
+        before = self.err("ip4", "bad inner header, dropped")
+        self.send_and_assert_no_replies(self.pg0, N_PKTS * [pkt])
+        self.assertEqual(
+            self.err("ip4", "bad inner header, dropped"), before + N_PKTS
+        )
+
+    def test_bad_outer_length(self):
+        """an outer IPv6 payload length past the packet is dropped"""
+        self.add_entry(self.subnet6, SRC6)
+        inner = self.inner6()
+        pkt = (
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / IPv6(src=SRC6_IN, dst=self.host6, hlim=64, nh=41, plen=len(inner) + 100)
+            / inner
+        )
+        before = self.err("ip6", "bad outer length, dropped")
+        self.send_and_assert_no_replies(self.pg0, N_PKTS * [pkt])
+        self.assertEqual(
+            self.err("ip6", "bad outer length, dropped"), before + N_PKTS
+        )
+
+    def test_trailing_bytes(self):
+        """bytes past the outer packet are not forwarded with the inner one"""
+        self.add_entry(self.subnet4, SRC4)
+        inner = bytes(self.inner4())
+        pkt = (
+            Ether(dst=self.pg0.local_mac, src=self.pg0.remote_mac)
+            / IP(src=SRC4_IN, dst=self.host4_hi, ttl=64, proto=4, len=20 + len(inner))
+            / (inner + b"\x5a" * 30)
+        )
+        for p in self.expect_decapped4(pkt):
+            self.assertEqual(len(p), len(Ether()) + len(inner))
 
     def test_add_replace_del_dump(self):
         """entries are added, replaced, dumped and deleted"""
@@ -494,6 +584,13 @@ class TestSonicExtSubnetDecap(SonicExtSubnetDecapBase):
             },
         )
         self.assertIn(self.subnet4, self.vapi.cli("show sonic-ext subnet-decap"))
+
+        self.vapi.cli(
+            "sonic-ext subnet-decap add dst %s src ::/0 via %s"
+            % (self.subnet6, self.tun.name)
+        )
+        self.assertIn("src ::/0", self.vapi.cli("show sonic-ext subnet-decap"))
+        self.vapi.cli("sonic-ext subnet-decap del dst %s src ::/0" % self.subnet6)
 
         with self.assertRaises(CliFailedCommandError):
             self.vapi.cli(

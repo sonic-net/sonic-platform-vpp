@@ -568,15 +568,17 @@ show_sonic_ext_subnet_decap_command_fn (vlib_main_t *vm,
 		   sonic_ext_main.subnet_decap ? "on" : "off",
 		   sdm->arc_enabled ? "enabled" : "disabled");
   for (fproto = FIB_PROTOCOL_IP4; fproto < FIB_PROTOCOL_IP_MAX; fproto++)
-    vec_foreach (e, sdm->entries[fproto])
-      {
+    {
+      ip46_type_t type = fib_proto_to_ip46 (fproto);
+
+      vec_foreach (e, sdm->entries[fproto])
 	vlib_cli_output (vm, "  table %u dst %U/%u src %U/%u via %U flags %U",
-			 e->table_id, format_ip46_address, &e->dst,
-			 IP46_TYPE_ANY, e->dst_len, format_ip46_address,
-			 &e->src, IP46_TYPE_ANY, e->src_len,
-			 format_vnet_sw_if_index_name, vnm, e->sw_if_index,
-			 format_tunnel_encap_decap_flags, e->flags);
-      }
+			 e->table_id, format_ip46_address, &e->dst, type,
+			 e->dst_len, format_ip46_address, &e->src, type,
+			 e->src_len, format_vnet_sw_if_index_name, vnm,
+			 e->sw_if_index, format_tunnel_encap_decap_flags,
+			 e->flags);
+    }
   return 0;
 }
 

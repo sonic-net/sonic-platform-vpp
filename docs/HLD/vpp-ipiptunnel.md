@@ -810,8 +810,9 @@ within the VLAN /21) are allowed; the longest dst, then the longest src, wins.
 
 The feature nodes `sonic-ext-ip4-subnet-decap` and `sonic-ext-ip6-subnet-decap`
 run on the `ip4-unicast` / `ip6-unicast` arcs of every interface, after the ACL
-plugin's ingress feature and before `ip4-lookup` / `ip6-lookup`, while an entry
-exists:
+plugin's ingress feature and `ip4-not-enabled` / `ip6-not-enabled` (so an
+interface without IP drops IP-in-IP as any other packet) and before
+`ip4-lookup` / `ip6-lookup`, while an entry exists:
 
 ```mermaid
 flowchart LR
@@ -828,6 +829,18 @@ decap tunnel, counts the packet on it and sends the inner packet to `ip4-input`
 or `ip6-input`. The inner TTL and DSCP are left as they are (pipe model). The
 decap tunnel has no address: each entry holds a refcounted IPv4 and IPv6
 enable on it so that `ip4-input` / `ip6-input` accept the inner packet.
+
+An outer fragment that matches an entry is dropped: an IPv4 one with MF or a
+fragment offset, and an IPv6 one whose Fragment header, as the first extension
+header, carries protocol 4 or 41 (every fragment carries it). Other IPv6
+extension headers are not parsed and those packets are forwarded as transit;
+VPP's P2P and P2MP decap do not decapsulate them either, as `ip6-local`
+dispatches on the first Next Header.
+
+The node checks the outer length against the buffer (`ip6-input` does not)
+and drops a packet whose inner header or inner length runs past the outer
+payload. Bytes past the outer packet, such as Ethernet padding, are trimmed
+from a single-buffer packet before the inner one is forwarded.
 
 The entries come from the binary API `sonic_ext_subnet_decap.api`
 (`sonic_ext_subnet_decap_add_del`, `sonic_ext_subnet_decap_dump`), kept apart
@@ -857,6 +870,19 @@ neither entry nor tunnel reference. Removal deletes the entry, then releases
 the tunnel; if the tunnel release fails, the entry is put back. Orchagent
 changes the source prefix by removing and re-adding the terms
 (`TunnelDecapOrch::setIpAttribute`), so terms take no SET.
+
+A P2MP or P2P term wins over an MP2MP term it overlaps: a P2MP term for
+`192.168.0.1` with an MP2MP term for `192.168.0.0/27`, sources `20.20.20.0/24`.
+The subnet decap node runs before `ip4-lookup`, so the P2MP term's tunnel in
+`ipip4-input` would never see the packet. SAIVPP therefore adds an overlap
+entry for each such pair, `{192.168.0.1/32, 20.20.20.0/24} -> P2MP term's
+tunnel`, which is more specific than the MP2MP entry. For a P2P term, the
+entry's source is the peer, `/32` (`/128`), if it is within the MP2MP term's
+sources. An overlap entry needs the two terms in one VRF and takes the exact
+term's `DECAP_COPY_ECN`. It is refcounted, so MP2MP terms that give the same
+entry (a `/24` and a `/27` destination with one source prefix) share it.
+It is added when the second term of the pair is created, in that term's
+transaction, and removed before either term is.
 
 If VPP lacks the subnet decap API (an older VPP), SAIVPP logs a warning at
 connect, and an MP2MP term create returns `SAI_STATUS_NOT_SUPPORTED`; so does

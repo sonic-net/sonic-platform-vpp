@@ -48,6 +48,7 @@ typedef enum
   _ (DECAPPED, "decapsulated")                                                \
   _ (NO_MATCH, "IP-in-IP, no subnet decap entry")                             \
   _ (FRAGMENT, "outer fragment, dropped")                                     \
+  _ (BAD_OUTER_LENGTH, "bad outer length, dropped")                           \
   _ (BAD_INNER, "bad inner header, dropped")
 
 typedef enum
@@ -114,18 +115,32 @@ sonic_ext_subnet_decap_lookup6 (const sonic_ext_subnet_decap_entry_t *entries,
   return 0;
 }
 
-/* The inner header follows the outer one in the first buffer and is of the
- * family the outer protocol says. */
+/* The inner header follows the outer one in the first buffer, is of the
+ * family the outer protocol says, and the inner packet fits in the outer
+ * payload. */
 static_always_inline int
-sonic_ext_subnet_decap_inner_ok (vlib_buffer_t *b, u8 inner_proto)
+sonic_ext_subnet_decap_inner_ok (vlib_buffer_t *b, u8 inner_proto,
+				 u32 payload)
 {
   const u8 *inner = vlib_buffer_get_current (b);
+  u32 avail = clib_min (payload, b->current_length);
 
   if (inner_proto == IP_PROTOCOL_IP_IN_IP)
-    return b->current_length >= sizeof (ip4_header_t) &&
-	   (inner[0] >> 4) == 4 &&
-	   ip4_header_bytes ((ip4_header_t *) inner) <= b->current_length;
-  return b->current_length >= sizeof (ip6_header_t) && (inner[0] >> 4) == 6;
+    {
+      const ip4_header_t *ip4 = (const ip4_header_t *) inner;
+
+      return avail >= sizeof (*ip4) && (inner[0] >> 4) == 4 &&
+	     ip4_header_bytes (ip4) <= avail &&
+	     clib_net_to_host_u16 (ip4->length) <= payload;
+    }
+  else
+    {
+      const ip6_header_t *ip6 = (const ip6_header_t *) inner;
+
+      return avail >= sizeof (*ip6) && (inner[0] >> 4) == 6 &&
+	     sizeof (*ip6) + clib_net_to_host_u16 (ip6->payload_length) <=
+	       payload;
+    }
 }
 
 static_always_inline void
@@ -139,10 +154,23 @@ sonic_ext_subnet_decap_one (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 rx_sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
   u8 error = (u8) ~0;
   u8 inner_proto;
+  int is_frag = 0;
+  u32 outer_hdr_len, outer_len;
   void *outer = vlib_buffer_get_current (b);
 
   if (is_ip6)
-    inner_proto = ((ip6_header_t *) outer)->protocol;
+    {
+      ip6_header_t *ip6 = outer;
+
+      /* Every fragment's Fragment header carries the original Next Header. */
+      inner_proto = ip6->protocol;
+      if (PREDICT_FALSE (inner_proto == IP_PROTOCOL_IPV6_FRAGMENTATION) &&
+	  b->current_length >= sizeof (*ip6) + sizeof (ip6_frag_hdr_t))
+	{
+	  inner_proto = ((ip6_frag_hdr_t *) (ip6 + 1))->next_hdr;
+	  is_frag = 1;
+	}
+    }
   else
     inner_proto = ((ip4_header_t *) outer)->protocol;
 
@@ -173,7 +201,17 @@ sonic_ext_subnet_decap_one (vlib_main_t *vm, vlib_node_runtime_t *node,
   *next = SONIC_EXT_SUBNET_DECAP_NEXT_DROP;
 
   if (is_ip6)
-    vlib_buffer_advance (b, sizeof (ip6_header_t));
+    {
+      ip6_header_t *ip6 = outer;
+
+      if (PREDICT_FALSE (is_frag))
+	{
+	  error = SONIC_EXT_SUBNET_DECAP_ERROR_FRAGMENT;
+	  goto drop;
+	}
+      outer_hdr_len = sizeof (*ip6);
+      outer_len = outer_hdr_len + clib_net_to_host_u16 (ip6->payload_length);
+    }
   else
     {
       ip4_header_t *ip4 = outer;
@@ -183,10 +221,27 @@ sonic_ext_subnet_decap_one (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  error = SONIC_EXT_SUBNET_DECAP_ERROR_FRAGMENT;
 	  goto drop;
 	}
-      vlib_buffer_advance (b, ip4_header_bytes (ip4));
+      outer_hdr_len = ip4_header_bytes (ip4);
+      outer_len = clib_net_to_host_u16 (ip4->length);
     }
 
-  if (PREDICT_FALSE (!sonic_ext_subnet_decap_inner_ok (b, inner_proto)))
+  /* ip6-input does not check the outer length against the buffer, and
+   * ip4-input lets the buffer run past it; bytes past it are not the outer
+   * packet's. */
+  if (PREDICT_FALSE (outer_len < outer_hdr_len ||
+		     outer_hdr_len > b->current_length ||
+		     outer_len > vlib_buffer_length_in_chain (vm, b)))
+    {
+      error = SONIC_EXT_SUBNET_DECAP_ERROR_BAD_OUTER_LENGTH;
+      goto drop;
+    }
+  if (PREDICT_FALSE (b->current_length > outer_len) &&
+      !(b->flags & VLIB_BUFFER_NEXT_PRESENT))
+    b->current_length = outer_len;
+  vlib_buffer_advance (b, outer_hdr_len);
+
+  if (PREDICT_FALSE (!sonic_ext_subnet_decap_inner_ok (
+	b, inner_proto, outer_len - outer_hdr_len)))
     {
       error = SONIC_EXT_SUBNET_DECAP_ERROR_BAD_INNER;
       goto drop;
@@ -334,13 +389,15 @@ VLIB_REGISTER_NODE (sonic_ext_ip6_subnet_decap_node) = {
 VNET_FEATURE_INIT (sonic_ext_ip4_subnet_decap_feat, static) = {
   .arc_name = "ip4-unicast",
   .node_name = "sonic-ext-ip4-subnet-decap",
-  .runs_after = VNET_FEATURES ("acl-plugin-in-ip4-fa", "ip4-validate"),
+  .runs_after = VNET_FEATURES ("acl-plugin-in-ip4-fa", "ip4-validate",
+			       "ip4-not-enabled"),
   .runs_before = VNET_FEATURES ("ip4-lookup"),
 };
 
 VNET_FEATURE_INIT (sonic_ext_ip6_subnet_decap_feat, static) = {
   .arc_name = "ip6-unicast",
   .node_name = "sonic-ext-ip6-subnet-decap",
-  .runs_after = VNET_FEATURES ("acl-plugin-in-ip6-fa", "ip6-validate"),
+  .runs_after = VNET_FEATURES ("acl-plugin-in-ip6-fa", "ip6-validate",
+			       "ip6-not-enabled"),
   .runs_before = VNET_FEATURES ("ip6-lookup"),
 };
