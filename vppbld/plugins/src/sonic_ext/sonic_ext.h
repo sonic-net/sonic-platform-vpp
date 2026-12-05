@@ -294,7 +294,8 @@ typedef enum
   _ (PBH, pbh, "pbh", 1, SAIVPP)                                              \
   _ (IFACE_LOOPBACK, iface_loopback, "iface-loopback", 1, SAIVPP)             \
   _ (DROP_REASON_STATS, drop_reason_stats, "drop-reason-stats", 1, VPP)       \
-  _ (TUNNEL_ENCAP_TTL, tunnel_encap_ttl, "tunnel-encap-ttl", 1, SAIVPP)
+  _ (TUNNEL_ENCAP_TTL, tunnel_encap_ttl, "tunnel-encap-ttl", 1, SAIVPP)       \
+  _ (SUBNET_DECAP, subnet_decap, "subnet-decap", 1, SAIVPP)
 
 /* Router-interface loopback (hairpin) packet action values, carried in the
  * sonic_ext_iface_loopback_set_action API and stored per sw_if_index. */
@@ -453,6 +454,7 @@ typedef struct
   /* ---- packet trimming ---- */
   u16 copp_msg_id_base;   /* sonic_ext_copp binary API base id */
   u16 tunnel_msg_id_base; /* sonic_ext_tunnel binary API base id */
+  u16 subnet_decap_msg_id_base; /* sonic_ext_subnet_decap API base id */
   u16 trim_msg_id_base;   /* binary API base id (setup_message_id_table) */
   u8 trim_configured;     /* any global trim policy pushed yet */
 
@@ -622,6 +624,10 @@ clib_error_t *sonic_ext_copp_api_hookup (vlib_main_t *vm);
 /* Register the compatibility-isolated tunnel binary API message table. Called
  * from sonic_ext_init(); sets sonic_ext_main.tunnel_msg_id_base. */
 clib_error_t *sonic_ext_tunnel_api_hookup (vlib_main_t *vm);
+
+/* Register the compatibility-isolated subnet decap binary API message table.
+ * Called from sonic_ext_init(); sets sonic_ext_main.subnet_decap_msg_id_base. */
+clib_error_t *sonic_ext_subnet_decap_api_hookup (vlib_main_t *vm);
 
 /* Policy is programmed on physical ports, while VLAN egress keeps the
  * sub-interface in VLIB_TX. Do not change VLIB_TX: the rewrite/TX path needs it. */
