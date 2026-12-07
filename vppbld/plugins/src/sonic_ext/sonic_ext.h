@@ -133,6 +133,11 @@ sonic_ext_ip6_locate_transport (const ip6_header_t *ip6, u32 available,
 /* Buffer flag: sonic-ext-capture stamped orig_rx_sw_if_index for this
  * packet (see "Not self-cleaning" above). */
 #define SONIC_EXT_BUFFER_F_CAPTURED VNET_BUFFER_F_AVAIL3
+/* Buffer flag: the frame came in over a member tunnel of an L2 protection
+ * entry, from that tunnel's peer (see l2_protection.c), and
+ * protection_peer_sw_if_index holds the tunnel. Set at L2 input, it survives
+ * routing, which replaces the RX interface. */
+#define SONIC_EXT_BUFFER_F_PROTECTION_PEER VNET_BUFFER_F_AVAIL4
 
 /*
  * orig_vlan_tag: outermost 802.1Q (or 802.1ad) tag observed on the
@@ -164,6 +169,10 @@ typedef struct
   u32 orig_rx_sw_if_index;
   u32 orig_vlan_tag;
   u32 mirror_sw_if_index; /* deferred egress mirror dst; ~0 = none */
+  /* Valid only with SONIC_EXT_BUFFER_F_PROTECTION_PEER. Here rather than in
+   * the side-band (sonic_ext_vnet_buf.h) because it must follow the frame
+   * into l2-flood clones, which the side-band slots do not. */
+  u32 protection_peer_sw_if_index;
 } sonic_ext_buffer_opaque_t;
 
 STATIC_ASSERT (sizeof (sonic_ext_buffer_opaque_t) <=
@@ -305,7 +314,8 @@ typedef enum
   _ (DROP_REASON_STATS, drop_reason_stats, "drop-reason-stats", 1, VPP)       \
   _ (TUNNEL_ENCAP_TTL, tunnel_encap_ttl, "tunnel-encap-ttl", 1, SAIVPP)       \
   _ (SUBNET_DECAP, subnet_decap, "subnet-decap", 1, SAIVPP)                   \
-  _ (ISOLATION_GROUP, isolation_group, "isolation-group", 1, SAIVPP)
+  _ (ISOLATION_GROUP, isolation_group, "isolation-group", 1, SAIVPP)          \
+  _ (L2_PROTECTION, l2_protection, "l2-protection", 1, SAIVPP)
 
 /* Router-interface loopback (hairpin) packet action values, carried in the
  * sonic_ext_iface_loopback_set_action API and stored per sw_if_index. */
@@ -397,6 +407,35 @@ typedef struct
   u64 violate_packets;
 } sonic_ext_copp_ip2me_policer_t;
 
+/*
+ * L2 output protection (l2_protection.c), the SAI bridge-port protection
+ * model. While an entry is active, the frames a protected interface would
+ * send are sent instead over one of its members, tunnels to the peers that
+ * can still reach the same host, chosen per flow. Frames that a member's peer
+ * sent over that member tunnel are dropped rather than sent back to a peer.
+ */
+#define SONIC_EXT_L2_PROT_N_ARCS 3 /* l2-output-ip4, -ip6 and -nonip */
+/* The API carries the member count in a u8 */
+#define SONIC_EXT_L2_PROT_MAX_MEMBERS 255
+
+typedef struct
+{
+  u32 tunnel_sw_if_index;
+  mac_address_t dst_mac; /* inner DMAC: the peer's router MAC */
+  /* Per arc node, the next node to the tunnel's output node. */
+  u32 next_index[SONIC_EXT_L2_PROT_N_ARCS];
+} sonic_ext_l2_prot_member_t;
+
+typedef struct
+{
+  u32 sw_if_index; /* the protected interface, a sup interface (bond) */
+  u8 active;	   /* send over the members (SAI PROTECTION path) */
+  mac_address_t src_mac;	       /* inner SMAC: the local router MAC */
+  sonic_ext_l2_prot_member_t *members; /* vec */
+  /* The interface and its sub-interfaces, which have the arcs enabled. */
+  u32 *tx_sw_if_indices;
+} sonic_ext_l2_prot_t;
+
 typedef struct
 {
   /* API message ID base */
@@ -419,6 +458,19 @@ typedef struct
    * tunnel-encap-ttl output-arc nodes on worker threads. Gated by the
    * tunnel_encap_ttl feature toggle above. */
   u8 *tunnel_encap_ttl_by_sw_if_index;
+
+  /* L2 output protection entries, and the entry (pool index, ~0 = none) of
+   * each L2 TX sw_if_index. Written only from the main thread under the
+   * worker barrier; read by the l2-protection nodes on worker threads.
+   * Gated by the l2_protection feature toggle above. */
+  sonic_ext_l2_prot_t *l2_prots;
+  u32 *l2_prot_index_by_tx;
+  /* Per tunnel sw_if_index, the number of entries it is a member of; the
+   * peer-marking L2 input nodes are enabled on it while that is not 0. */
+  u32 *l2_prot_peer_refs;
+  /* Per member tunnel sw_if_index, its peer VTEP: the outer source of what
+   * the peer sends over it. Set while l2_prot_peer_refs is not 0. */
+  ip46_address_t *l2_prot_peer_addrs;
 
   /* Set once capture/host-xc have been enabled on all existing
    * interfaces, so that toggling on/off is idempotent. */
@@ -473,6 +525,7 @@ typedef struct
   u16 tunnel_msg_id_base; /* sonic_ext_tunnel binary API base id */
   u16 subnet_decap_msg_id_base; /* sonic_ext_subnet_decap API base id */
   u16 isolation_msg_id_base; /* sonic_ext_isolation binary API base id */
+  u16 l2_protection_msg_id_base; /* sonic_ext_l2_protection API base id */
   u16 trim_msg_id_base;   /* binary API base id (setup_message_id_table) */
   u8 trim_configured;     /* any global trim policy pushed yet */
 
@@ -646,6 +699,10 @@ clib_error_t *sonic_ext_tunnel_api_hookup (vlib_main_t *vm);
 /* Register the compatibility-isolated subnet decap binary API message table.
  * Called from sonic_ext_init(); sets sonic_ext_main.subnet_decap_msg_id_base. */
 clib_error_t *sonic_ext_subnet_decap_api_hookup (vlib_main_t *vm);
+/* Register the compatibility-isolated L2 protection binary API message table.
+ * Called from sonic_ext_init(); sets
+ * sonic_ext_main.l2_protection_msg_id_base. */
+clib_error_t *sonic_ext_l2_protection_api_hookup (vlib_main_t *vm);
 
 /* Register the compatibility-isolated L2 isolation group binary API message
  * table. Called from sonic_ext_init(); sets sonic_ext_main.isolation_msg_id_base. */
@@ -846,5 +903,23 @@ int sonic_ext_iface_loopback_set_action (u32 sw_if_index, u8 action);
  * on the tunnel while it is non-zero; 0 removes it. Returns 0 on success, a
  * VNET_API_ERROR_* on failure. Honours the tunnel_encap_ttl feature toggle. */
 int sonic_ext_tunnel_encap_ttl_set (u32 sw_if_index, u8 ttl);
+
+/* Add or replace the L2 output protection entry of sw_if_index, a sup
+ * interface such as a bond; its sub-interfaces are covered too. Only the
+ * tunnel_sw_if_index and dst_mac of each member are read. While active, its
+ * IP frames are sent over a member chosen by flow hash with the inner
+ * SMAC/DMAC rewritten, and dropped if there is no member, if they are on the
+ * non-IP arc, or if a member tunnel of this entry received them from its peer;
+ * otherwise they are sent as usual.
+ * Returns 0 or a VNET_API_ERROR_*. Honours the l2_protection feature
+ * toggle. */
+int sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
+				 const mac_address_t *src_mac,
+				 const sonic_ext_l2_prot_member_t *members,
+				 u32 n_members);
+
+/* Remove the L2 output protection entry of sw_if_index. Returns 0 or a
+ * VNET_API_ERROR_*. Honours the l2_protection feature toggle. */
+int sonic_ext_l2_protection_del (u32 sw_if_index);
 
 #endif /* __included_sonic_ext_h__ */

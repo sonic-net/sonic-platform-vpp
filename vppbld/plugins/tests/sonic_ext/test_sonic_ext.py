@@ -64,6 +64,7 @@ class SonicExtAllFeaturesBase(VppTestCase):
         "tunnel-encap-ttl": "saivpp",
         "subnet-decap": "saivpp",
         "isolation-group": "saivpp",
+        "l2-protection": "saivpp",
     }
 
     def show_features(self):
