@@ -1,5 +1,5 @@
 diff --git a/src/plugins/acl/acl.c b/src/plugins/acl/acl.c
-index b00fd8eefd632564209104a2f0dd4d593710faa6..8faec979f1ee8c63e9d4e65f43eaa96d797725a7 100644
+index b00fd8eefd632564209104a2f0dd4d593710faa6..35225c641a08548feccd874bf8c15ea6cb09fba0 100644
 --- a/src/plugins/acl/acl.c
 +++ b/src/plugins/acl/acl.c
 @@ -363,6 +363,17 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
@@ -89,11 +89,35 @@ index b00fd8eefd632564209104a2f0dd4d593710faa6..8faec979f1ee8c63e9d4e65f43eaa96d
  }
  
  static void
+@@ -4015,6 +4037,13 @@ acl_init (vlib_main_t * vm)
+   am->vnet_main = vnet_get_main ();
+   am->log_default = vlib_log_register_class ("acl_plugin", 0);
+ 
++  const vlib_node_t *vxlan4_input =
++    vlib_get_node_by_name (vm, (u8 *) "vxlan4-input");
++  const vlib_node_t *vxlan6_input =
++    vlib_get_node_by_name (vm, (u8 *) "vxlan6-input");
++  am->vxlan4_input_node_index = vxlan4_input ? vxlan4_input->index : ~0u;
++  am->vxlan6_input_node_index = vxlan6_input ? vxlan6_input->index : ~0u;
++
+   /* Ask for a correctly-sized block of API message decode slots */
+   am->msg_id_base = setup_message_id_table ();
+ 
 diff --git a/src/plugins/acl/acl.h b/src/plugins/acl/acl.h
-index b723bfeb38e07d3a17815f4d07a72e15ec23ef58..538f74b3fb0970f8680d5cc8589ef438dcf82fea 100644
+index b723bfeb38e07d3a17815f4d07a72e15ec23ef58..aad392d5f4aa7222d8a229175155f236ea772609 100644
 --- a/src/plugins/acl/acl.h
 +++ b/src/plugins/acl/acl.h
-@@ -386,11 +386,12 @@ extern acl_main_t acl_main;
+@@ -314,6 +314,9 @@ typedef struct {
+ 
+   /* deferred mirror stamper, NULL when no platform plugin registered */
+   acl_deferred_mirror_stamp_fn deferred_mirror_stamp;
++
++  u32 vxlan4_input_node_index;
++  u32 vxlan6_input_node_index;
+ } acl_main_t;
+ 
+ #define acl_log_err(...) \
+@@ -386,11 +389,12 @@ extern acl_main_t acl_main;
  
  /* Validate before mutating either an ACL or a binding. Replacing rules
   * are supplied only while validating an ACL replacement. */
@@ -139,7 +163,7 @@ index 7b52c80e27f877dca240a270db7ace59d147a956..8a24b628eaae6a9eea155c38ecc0b160
  
  
 diff --git a/src/plugins/acl/dataplane_node.c b/src/plugins/acl/dataplane_node.c
-index 6266718bd73b361582ed0fd97b68b3e3f8149515..2111023dd822582f8f38057a0d59d63d438a19bf 100644
+index 6266718bd73b361582ed0fd97b68b3e3f8149515..b90ba4d2911b5e890b4e10a63fe21d9010296eea 100644
 --- a/src/plugins/acl/dataplane_node.c
 +++ b/src/plugins/acl/dataplane_node.c
 @@ -19,6 +19,7 @@
@@ -166,7 +190,7 @@ index 6266718bd73b361582ed0fd97b68b3e3f8149515..2111023dd822582f8f38057a0d59d63d
  
        next[0] = 0;		/* drop by default */
  
-@@ -482,7 +483,35 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+@@ -482,7 +483,37 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
  							     &match_acl_in_index,
  							     &match_rule_index,
  							     &trace_bitmap);
@@ -178,8 +202,10 @@ index 6266718bd73b361582ed0fd97b68b3e3f8149515..2111023dd822582f8f38057a0d59d63d
 +          ethernet_header_t *inner;
 +          u32 acl_pos, acl_index, rule_index, inner_trace = 0;
 +          u8 inner_action;
-+          if (acl_vxlan_inner_tuple (vm, b[0], is_ip6, is_l2_path,
-+                                     &inner_tuple, &udp, &inner) &&
++          u32 vxlan_input_node_index = is_ip6 ? am->vxlan6_input_node_index :
++                                                am->vxlan4_input_node_index;
++          if (acl_vxlan_inner_tuple (vxlan_input_node_index, b[0], is_ip6,
++                                     is_l2_path, &inner_tuple, &udp, &inner) &&
 +              acl_plugin_match_5tuple_inline (
 +                am, lc_index0, (fa_5tuple_opaque_t *) &inner_tuple,
 +                inner_tuple.pkt.is_ip6, &inner_action, &acl_pos, &acl_index,
@@ -415,10 +441,10 @@ index 2db3d6800dfed1f0832761e50803ff5b7bbae5b7..1d72a0d002c53b4275720bc2fdc7b352
  
 diff --git a/src/plugins/acl/vxlan_rewrite.h b/src/plugins/acl/vxlan_rewrite.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..236e1f24ba07cd83cddba476439ff9a843f26aac
+index 0000000000000000000000000000000000000000..801a679d46a3c44b222233ede4b182e7ea510695
 --- /dev/null
 +++ b/src/plugins/acl/vxlan_rewrite.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +/* SPDX-License-Identifier: Apache-2.0 */
 +#ifndef included_acl_vxlan_rewrite_h
 +#define included_acl_vxlan_rewrite_h
@@ -428,10 +454,13 @@ index 0000000000000000000000000000000000000000..236e1f24ba07cd83cddba476439ff9a8
 +/* Only registered VXLAN listeners qualify, including non-default UDP ports.
 + * The physical egress ACL runs after the outer IP rewrite. */
 +static_always_inline int
-+acl_vxlan_inner_tuple (vlib_main_t *vm, vlib_buffer_t *b, int is_ip6,
-+                       int is_l2_path, fa_5tuple_t *tuple,
-+                       udp_header_t **udp, ethernet_header_t **inner)
++acl_vxlan_inner_tuple (u32 vxlan_input_node_index, vlib_buffer_t *b, int is_ip6,
++                       int is_l2_path, fa_5tuple_t *tuple, udp_header_t **udp,
++                       ethernet_header_t **inner)
 +{
++  if (vxlan_input_node_index == ~0u)
++    return 0;
++
 +  const u8 vxlan_header_size = 8;
 +  u32 offset = is_l2_path ? ethernet_buffer_header_size (b) :
 +                           vnet_buffer (b)->ip.save_rewrite_length;
@@ -477,9 +506,7 @@ index 0000000000000000000000000000000000000000..236e1f24ba07cd83cddba476439ff9a8
 +    return 0;
 +  const udp_dst_port_info_t *port =
 +    udp_get_dst_port_info (&udp_main, dst_port, !is_ip6);
-+  const char *input_node = is_ip6 ? "vxlan6-input" : "vxlan4-input";
-+  if (!port ||
-+      strcmp ((char *) vlib_get_node (vm, port->node_index)->name, input_node))
++  if (!port || port->node_index != vxlan_input_node_index)
 +    return 0;
 +
 +  length = clib_min (length, offset + udp_length);
