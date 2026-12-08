@@ -14,7 +14,7 @@
 include_directories(${CMAKE_SOURCE_DIR})
 
 # for generated API headers (sonic_ext_copp.api.*, sonic_ext_trim.api.*,
-# sonic_ext_tunnel.api.*):
+# sonic_ext_tunnel.api.*, sonic_ext_subnet_decap.api.*):
 include_directories(${CMAKE_BINARY_DIR})
 
 add_vpp_plugin(sonic_ext
@@ -46,6 +46,9 @@ add_vpp_plugin(sonic_ext
   ip6_loopback_node.c
   tunnel_encap_ttl_node.c
   tunnel_api.c
+  subnet_decap.c
+  subnet_decap_api.c
+  subnet_decap_node.c
   trim_admission_node.c
   trim_api.c
   trim_cli.c
@@ -55,6 +58,7 @@ add_vpp_plugin(sonic_ext
   sonic_ext_copp.api
   sonic_ext_trim.api
   sonic_ext_tunnel.api
+  sonic_ext_subnet_decap.api
 
   LINK_LIBRARIES
   lcp

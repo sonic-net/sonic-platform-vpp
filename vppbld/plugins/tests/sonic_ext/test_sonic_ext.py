@@ -62,6 +62,7 @@ class SonicExtAllFeaturesBase(VppTestCase):
         "pbh": "saivpp",
         "iface-loopback": "saivpp",
         "tunnel-encap-ttl": "saivpp",
+        "subnet-decap": "saivpp",
     }
 
     def show_features(self):
