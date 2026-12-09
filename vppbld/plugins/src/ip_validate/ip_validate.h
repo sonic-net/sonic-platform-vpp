@@ -29,9 +29,31 @@ typedef struct
    * "ip-validate { link-local-drop off }" in startup.conf.
    */
   u8 link_local_drop;
+
+  /*
+   * IPv4 / IPv6 MTU of each interface, indexed by sw_if_index, ~0 when the
+   * interface is gone.  Kept current by the MTU-change callback so the
+   * nodes need no sw_interface pool lookup per packet.  Only resized under
+   * the worker barrier, on interface creation.
+   */
+  u32 *ip4_mtu_by_sw_if_index;
+  u32 *ip6_mtu_by_sw_if_index;
 } ip_validate_main_t;
 
 extern ip_validate_main_t ip_validate_main;
+
+/*
+ * SAI router interface MTU is an ingress check: a routed packet larger than
+ * the MTU of the interface it arrived on is dropped.  VPP itself only checks
+ * MTU on egress, in ip4-rewrite / ip6-rewrite.
+ */
+static_always_inline int
+ip_validate_exceeds_rx_mtu (const u32 *mtu_by_sw_if_index, u32 sw_if_index,
+			    u32 packet_length)
+{
+  return sw_if_index < vec_len (mtu_by_sw_if_index) &&
+	 packet_length > mtu_by_sw_if_index[sw_if_index];
+}
 
 extern vlib_node_registration_t ip4_validate_node;
 extern vlib_node_registration_t ip6_validate_node;
