@@ -290,22 +290,29 @@ class TestSonicExtTrimDataplane(SonicExtTrimDataplaneBase):
 
     def test_deferred_egress_mirror(self):
         """Downstream mirroring runs once after trimming or policy bypass."""
-        acl = self.vapi.acl_add_replace(
+        # sonic_ext_acl.api: IN_PORT | MIRROR, mirror flag DEFERRED.
+        acl = self.vapi.sonic_acl_add_replace(
             acl_index=0xFFFFFFFF,
             tag="trim-egress-mirror",
             count=1,
             r=[
                 dict(
-                    is_permit=3,
-                    src_prefix="0.0.0.0/0",
-                    dst_prefix="0.0.0.0/0",
-                    proto=17,
-                    srcport_or_icmptype_first=0,
-                    srcport_or_icmptype_last=65535,
-                    dstport_or_icmpcode_first=0,
-                    dstport_or_icmpcode_last=65535,
-                    in_sw_if_index=self.pg0.sw_if_index,
-                    mirror_action=(1 << 28) | self.pg2.sw_if_index,
+                    rule=dict(
+                        is_permit=1,
+                        src_prefix="0.0.0.0/0",
+                        dst_prefix="0.0.0.0/0",
+                        proto=17,
+                        srcport_or_icmptype_first=0,
+                        srcport_or_icmptype_last=65535,
+                        dstport_or_icmpcode_first=0,
+                        dstport_or_icmpcode_last=65535,
+                    ),
+                    ext=dict(
+                        flags=0x1 | 0x4,
+                        in_sw_if_index=self.pg0.sw_if_index,
+                        mirror_sw_if_index=self.pg2.sw_if_index,
+                        mirror_flags=0x1,
+                    ),
                 )
             ],
         ).acl_index

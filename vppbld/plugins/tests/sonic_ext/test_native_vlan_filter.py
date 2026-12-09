@@ -137,13 +137,17 @@ class NativeVlanFilterBase(VppAsfTestCase):
 
     @staticmethod
     def rule(vlan=0, action=1, ipv6=False):
-        return dict(is_permit=action, src_prefix="::/0" if ipv6 else "0.0.0.0/0",
-                    dst_prefix="::/0" if ipv6 else "0.0.0.0/0", proto=0,
-                    srcport_or_icmptype_last=65535, dstport_or_icmpcode_last=65535,
-                    outer_vlan_id=vlan, outer_vlan_id_mask=0xFFF if vlan else 0)
+        # sonic_acl_rule; ext flag 0x2 is SONIC_ACL_EXT_OUTER_VLAN.
+        return dict(rule=dict(is_permit=action,
+                              src_prefix="::/0" if ipv6 else "0.0.0.0/0",
+                              dst_prefix="::/0" if ipv6 else "0.0.0.0/0", proto=0,
+                              srcport_or_icmptype_last=65535,
+                              dstport_or_icmpcode_last=65535),
+                    ext=dict(flags=0x2 if vlan else 0, outer_vlan_id=vlan,
+                             outer_vlan_id_mask=0xFFF if vlan else 0))
 
     def bind(self, interface, rules):
-        acl = self.rpc("acl_add_replace", acl_index=NO_INDEX, count=len(rules),
+        acl = self.rpc("sonic_acl_add_replace", acl_index=NO_INDEX, count=len(rules),
                        r=rules, tag="native-vlan-regression").acl_index
         self.addCleanup(self.rpc, "acl_del", acl_index=acl)
         self.rpc("acl_interface_set_acl_list", sw_if_index=interface,

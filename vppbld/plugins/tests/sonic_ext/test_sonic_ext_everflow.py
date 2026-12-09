@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Everflow dataplane tests (ACL PERMIT_MIRROR + sonic-ext deferred clone).
+"""Everflow dataplane tests (sonic-ext ACL MIRROR extension + deferred clone).
 
-Covers the dataplane half of SONiC Everflow: patch 0019's PERMIT_MIRROR
-action (is_permit == 3) and sonic-ext's deferred MIRROR_EGRESS stamper /
+Covers the dataplane half of SONiC Everflow: the SONIC_ACL_EXT_MIRROR rule
+extension (a permit rule plus a mirror destination, installed with
+sonic_acl_add_replace) and sonic-ext's deferred MIRROR_EGRESS stamper /
 sonic-ext-egress-mirror node.  Bindings go through the ACL and sonic-ext
 binary APIs the same way sairedis does, against packet-generator ports, so
 the tests isolate the dataplane from SAI.
@@ -13,10 +14,9 @@ Topology:
     pg1  routed egress             <- original packet
     pg2  mirror destination        <- ACL clone (SPAN-style)
 
-An immediate PERMIT_MIRROR clone is taken in the ACL node and is the
-original L2 frame.  A deferred clone (ACL_MIRROR_F_DEFERRED, ingress ACL,
-stamper registered) is taken later on interface-output and matches the
-post-rewrite forwarded packet.  Non-matching traffic is forwarded by a
+An immediate mirror clone is taken in the ACL node and is the original L2
+frame.  A deferred clone (SONIC_ACL_MIRROR_F_DEFERRED, ingress ACL) is taken
+later on interface-output and matches the post-rewrite forwarded packet.  Non-matching traffic is forwarded by a
 trailing permit-all rule and must not be cloned.
 """
 
@@ -31,26 +31,18 @@ from asfframework import VppTestRunner
 from config import config
 from framework import VppTestCase
 from vpp_acl import AclRule, VppAcl, VppAclInterface
-from vpp_papi import VppEnum
 
-# acl_types.api: ACL_ACTION_API_PERMIT / PERMIT_MIRROR.  Numeric fallbacks
-# keep the file importable if the enum is missing for some reason.
-try:
-    ACL_PERMIT = int(VppEnum.vl_api_acl_action_t.ACL_ACTION_API_PERMIT)
-except AttributeError:
-    ACL_PERMIT = 1
-try:
-    ACL_PERMIT_MIRROR = int(
-        VppEnum.vl_api_acl_action_t.ACL_ACTION_API_PERMIT_MIRROR
-    )
-except AttributeError:
-    ACL_PERMIT_MIRROR = 3
+ACL_DENY = 0
+ACL_PERMIT = 1
+ACL_PERMIT_REFLECT = 2
 
-# Packed mirror_action: dest sw_if_index in bits 27:0, flags in 31:28.
-# Must match vppbld/patches/0019-acl-add-permit-mirror-action-for-everflow.patch.
-ACL_MIRROR_SW_IF_INDEX_MASK = 0x0FFFFFFF
-ACL_MIRROR_FLAGS_SHIFT = 28
-ACL_MIRROR_F_DEFERRED = 1 << 0
+# sonic_ext_acl.api
+SONIC_ACL_EXT_IN_PORT = 0x1
+SONIC_ACL_EXT_MIRROR = 0x4
+SONIC_ACL_MIRROR_F_DEFERRED = 0x1
+
+VNET_API_ERROR_INVALID_VALUE = -7
+VNET_API_ERROR_UNSUPPORTED = -126
 
 PROTO_UDP = 17
 PROTO_TCP = 6
@@ -59,22 +51,15 @@ MATCH_DPORT = 4321
 PAYLOAD = b"everflow-ut"
 
 
-def pack_mirror_action(sw_if_index, deferred=False):
-    flags = ACL_MIRROR_F_DEFERRED if deferred else 0
-    return (flags << ACL_MIRROR_FLAGS_SHIFT) | (
-        sw_if_index & ACL_MIRROR_SW_IF_INDEX_MASK
-    )
-
-
 class MirrorAclRule(AclRule):
-    """AclRule that encodes patch 0018/0019 fields VPP's helper does not know."""
+    """AclRule encoded as a sonic_acl_rule: upstream rule + SONiC extension."""
 
     def __init__(
         self,
         is_permit,
-        mirror_sw_if_index=0,
+        mirror_sw_if_index=None,
         deferred=False,
-        in_sw_if_index=0,
+        in_sw_if_index=None,
         **kwargs
     ):
         super(MirrorAclRule, self).__init__(is_permit, **kwargs)
@@ -83,12 +68,35 @@ class MirrorAclRule(AclRule):
         self.in_sw_if_index = in_sw_if_index
 
     def encode(self):
-        encoded = super(MirrorAclRule, self).encode()
-        encoded["in_sw_if_index"] = self.in_sw_if_index
-        encoded["mirror_action"] = pack_mirror_action(
-            self.mirror_sw_if_index, self.deferred
+        ext = dict(flags=0, in_sw_if_index=0, mirror_sw_if_index=0, mirror_flags=0)
+        if self.in_sw_if_index is not None:
+            ext["flags"] |= SONIC_ACL_EXT_IN_PORT
+            ext["in_sw_if_index"] = self.in_sw_if_index
+        if self.mirror_sw_if_index is not None:
+            ext["flags"] |= SONIC_ACL_EXT_MIRROR
+            ext["mirror_sw_if_index"] = self.mirror_sw_if_index
+            if self.deferred:
+                ext["mirror_flags"] = SONIC_ACL_MIRROR_F_DEFERRED
+        return dict(rule=super(MirrorAclRule, self).encode(), ext=ext)
+
+
+class SonicAcl(VppAcl):
+    """VppAcl installed with sonic_acl_add_replace; delete/dump stay upstream."""
+
+    def add_vpp_config(self, expect_error=False):
+        reply = self._test.vapi.papi.sonic_acl_add_replace(
+            acl_index=self._acl_index,
+            tag=self.tag or "",
+            count=self.count,
+            r=self.encode_rules(),
         )
-        return encoded
+        if expect_error:
+            self._test.assertNotEqual(reply.retval, 0, reply)
+            return reply.retval
+        self._test.assertEqual(reply.retval, 0, reply)
+        self._acl_index = reply.acl_index
+        self._test.registry.register(self, self._test.logger)
+        return self
 
 
 class EverflowAclTopoBase(VppTestCase):
@@ -99,6 +107,16 @@ class EverflowAclTopoBase(VppTestCase):
     extra_vpp_plugin_config = [
         "plugin",
         "acl_plugin.so",
+        "{",
+        "enable",
+        "}",
+        "plugin",
+        "linux_cp_plugin.so",
+        "{",
+        "enable",
+        "}",
+        "plugin",
+        "sonic_ext_plugin.so",
         "{",
         "enable",
         "}",
@@ -156,28 +174,26 @@ class EverflowAclTopoBase(VppTestCase):
         return eth / ip / l4 / Raw(PAYLOAD)
 
     def permit_all(self):
-        # Same encoder as the mirror rule so in_sw_if_index / mirror_action
-        # are present on the API struct (AclRule.encode() does not know them).
         return MirrorAclRule(is_permit=ACL_PERMIT)
 
     def mirror_rule(self, deferred=False, mirror_sw_if_index=None, **kwargs):
         if mirror_sw_if_index is None:
             mirror_sw_if_index = self.mirror.sw_if_index
         return MirrorAclRule(
-            is_permit=ACL_PERMIT_MIRROR,
+            is_permit=ACL_PERMIT,
             mirror_sw_if_index=mirror_sw_if_index,
             deferred=deferred,
             **kwargs
         )
 
-    def install_input_acl(self, rules, sw_if_index=None):
+    def install_input_acl(self, rules, sw_if_index=None, n_input=1):
         if sw_if_index is None:
             sw_if_index = self.ing.sw_if_index
         if self._acl is None:
-            self._acl = VppAcl(self, rules=rules)
+            self._acl = SonicAcl(self, rules=rules)
             self._acl.add_vpp_config()
             self._acl_if = VppAclInterface(
-                self, sw_if_index=sw_if_index, n_input=1, acls=[self._acl]
+                self, sw_if_index=sw_if_index, n_input=n_input, acls=[self._acl]
             )
             self._acl_if.add_vpp_config()
         else:
@@ -228,20 +244,7 @@ class EverflowAclTopoBase(VppTestCase):
     "sonic_ext" in config.excluded_plugins, "Exclude sonic-ext plugin tests"
 )
 class SonicExtEverflowBase(EverflowAclTopoBase):
-    """Everflow with sonic-ext loaded so the deferred stamper is registered."""
-
-    extra_vpp_plugin_config = EverflowAclTopoBase.extra_vpp_plugin_config + [
-        "plugin",
-        "linux_cp_plugin.so",
-        "{",
-        "enable",
-        "}",
-        "plugin",
-        "sonic_ext_plugin.so",
-        "{",
-        "enable",
-        "}",
-    ]
+    """Everflow with sonic-ext owning the ACL MIRROR rule extension."""
 
     def enable_egress_mirror(self):
         self.vapi.sonic_ext_egress_mirror_enable_disable(enable=True)
@@ -255,7 +258,7 @@ class SonicExtEverflowBase(EverflowAclTopoBase):
 
 
 class TestSonicExtEverflowImmediate(SonicExtEverflowBase):
-    """Ingress ACL PERMIT_MIRROR, clone taken in the ACL node."""
+    """Ingress ACL mirror rule, clone taken in the ACL node."""
 
     def test_matching_packet_cloned_and_forwarded(self):
         """Match: original forwarded, immediate clone is the ingress L2 frame"""
@@ -373,7 +376,7 @@ class TestSonicExtEverflowImmediate(SonicExtEverflowBase):
                 self.assert_forwarded(fwd[0], miss)
 
     def test_in_port_scopes_the_rule(self):
-        """in_sw_if_index (patch 0018) matches only the listed ingress port"""
+        """SONIC_ACL_EXT_IN_PORT matches only the listed ingress port"""
         pkt = self.routed_pkt()
         self.install_input_acl(
             [
@@ -397,7 +400,7 @@ class TestSonicExtEverflowImmediate(SonicExtEverflowBase):
 
 
 class TestSonicExtEverflowDeferred(SonicExtEverflowBase):
-    """ACL_MIRROR_F_DEFERRED on an ingress ACL, clone taken at egress."""
+    """SONIC_ACL_MIRROR_F_DEFERRED on an ingress ACL, clone taken at egress."""
 
     def test_deferred_without_egress_node_does_not_clone(self):
         """Stamper claims the clone; with the egress node off, nothing is sent"""
@@ -420,19 +423,68 @@ class TestSonicExtEverflowDeferred(SonicExtEverflowBase):
         self.assert_egress_clone(mir[0], pkt)
 
 
-@unittest.skipIf("acl" in config.excluded_plugins, "Exclude acl plugin tests")
-class TestAclPermitMirrorNoStamper(EverflowAclTopoBase):
-    """Deferred flag with no sonic-ext plugin: ACL falls back to immediate clone."""
+class TestSonicExtEverflowValidation(SonicExtEverflowBase):
+    """Mirror extension validation, egress binding rules and dump."""
 
-    def test_deferred_falls_back_to_immediate_clone(self):
-        """No stamper registered: a deferred rule still clones in the ACL node"""
-        self.install_input_acl(
-            [self.mirror_rule(deferred=True), self.permit_all()]
+    def test_mirror_requires_plain_permit(self):
+        """A mirror extension on a deny or permit+reflect rule is rejected"""
+        for action in (ACL_DENY, ACL_PERMIT_REFLECT):
+            rule = self.mirror_rule()
+            rule.is_permit = action
+            acl = SonicAcl(self, rules=[rule])
+            self.assertEqual(
+                acl.add_vpp_config(expect_error=True), VNET_API_ERROR_INVALID_VALUE
+            )
+
+    def test_deferred_mirror_rejected_on_egress(self):
+        """A deferred mirror rule cannot be bound or replaced in on egress"""
+        acl = SonicAcl(self, rules=[self.mirror_rule(deferred=True)])
+        acl.add_vpp_config()
+        reply = self.vapi.papi.acl_interface_set_acl_list(
+            sw_if_index=self.fwd.sw_if_index, n_input=0, count=1,
+            acls=[acl.acl_index]
         )
-        pkt = self.routed_pkt()
-        fwd, mir = self.expect_mirrored(pkt)
-        self.assert_forwarded(fwd[0], pkt)
-        self.assert_ingress_clone(mir[0], pkt)
+        self.assertEqual(reply.retval, VNET_API_ERROR_UNSUPPORTED)
+
+        # An immediate mirror is fine on egress; a replace that makes it
+        # deferred would break the binding and leaves the old rule in place.
+        self.install_input_acl(
+            [self.mirror_rule(), self.permit_all()],
+            sw_if_index=self.fwd.sw_if_index, n_input=0
+        )
+        self._acl.rules[0].deferred = True
+        self.assertEqual(
+            self._acl.add_vpp_config(expect_error=True), VNET_API_ERROR_UNSUPPORTED
+        )
+        details = self.vapi.papi.sonic_acl_dump(acl_index=self._acl.acl_index)
+        self.assertEqual(details[0].r[0].ext.mirror_flags, 0)
+
+    def test_dump_round_trip(self):
+        """sonic_acl_dump returns the extension; acl_dump the upstream rule"""
+        self.install_input_acl(
+            [
+                self.mirror_rule(deferred=True, in_sw_if_index=self.ing.sw_if_index),
+                self.permit_all(),
+            ]
+        )
+        details = self.vapi.papi.sonic_acl_dump(acl_index=self._acl.acl_index)
+        self.assertEqual(len(details), 1)
+        r = details[0].r
+        self.assertEqual(details[0].count, 2)
+        self.assertEqual(
+            int(r[0].ext.flags), SONIC_ACL_EXT_IN_PORT | SONIC_ACL_EXT_MIRROR
+        )
+        self.assertEqual(r[0].ext.in_sw_if_index, self.ing.sw_if_index)
+        self.assertEqual(r[0].ext.mirror_sw_if_index, self.mirror.sw_if_index)
+        self.assertEqual(int(r[0].ext.mirror_flags), SONIC_ACL_MIRROR_F_DEFERRED)
+        self.assertEqual(int(r[0].rule.is_permit), ACL_PERMIT)
+        self.assertEqual(int(r[1].ext.flags), 0)
+        upstream = self.vapi.papi.acl_dump(acl_index=self._acl.acl_index)
+        self.assertEqual(int(upstream[0].r[0].is_permit), ACL_PERMIT)
+        self.assertIn("mirror", self.vapi.cli("show acl-plugin acl"))
+        ext = self.vapi.cli("show sonic-ext acl-ext")
+        self.assertIn("registered", ext)
+        self.assertRegex(ext, r"mirror: 1 \(deferred 1\)")
 
 
 if __name__ == "__main__":

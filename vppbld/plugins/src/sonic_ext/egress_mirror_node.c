@@ -17,9 +17,9 @@
 
 #include <sonic_ext/sonic_ext.h>
 
-/* Claims the ACL plugin's deferred mirror handoff: record the destination in
- * the sonic_ext cookie so sonic-ext-egress-mirror can clone the packet once it
- * reaches interface-output in its final wire form. */
+/* Deferred ACL mirror: record the destination in the sonic_ext cookie so
+ * sonic-ext-egress-mirror can clone the packet once it reaches
+ * interface-output in its final wire form. */
 int
 sonic_ext_acl_deferred_mirror_stamp (vlib_buffer_t *b, u32 rx_sw_if_index,
                                      u32 mirror_sw_if_index)
