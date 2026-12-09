@@ -294,8 +294,7 @@ typedef enum
   _ (PBH, pbh, "pbh", 1, SAIVPP)                                              \
   _ (IFACE_LOOPBACK, iface_loopback, "iface-loopback", 1, SAIVPP)             \
   _ (DROP_REASON_STATS, drop_reason_stats, "drop-reason-stats", 1, VPP)       \
-  _ (TUNNEL_ENCAP_TTL, tunnel_encap_ttl, "tunnel-encap-ttl", 1, SAIVPP)       \
-  _ (INGRESS_MTU, ingress_mtu, "ingress-mtu", 1, VPP)
+  _ (TUNNEL_ENCAP_TTL, tunnel_encap_ttl, "tunnel-encap-ttl", 1, SAIVPP)
 
 /* Router-interface loopback (hairpin) packet action values, carried in the
  * sonic_ext_iface_loopback_set_action API and stored per sw_if_index. */
