@@ -4,10 +4,14 @@ features:
   - punt-via-member: redirect punted unicast/ARP over aggregated interface (BVI, Bond) to the original member tap
   - host-xc: bypass ethernet-input for packets injected from the linux-cp host tap
   - nd-punt: send IPv6 Neighbor Discovery (RS/RA/NS/NA) to the linux-cp host tap instead of VPP's ND handlers, as ARP is
-  - copp-ifout: per-ethertype CoPP rate policing of punted traffic (ARP/LACP/LLDP/UDLD/TTL_ERROR) at linux-cp TAP egress
+  - copp-ifout: CoPP rate policing of punted traffic (ARP/LACP/LLDP/UDLD/TTL_ERROR/NEIGHBOR_MISS) at linux-cp TAP egress
   - copp-ip2me: CoPP identifier IP2ME/SNMP/SSH traffic on the ip4-punt arc
   - copp-udld: CoPP identifier for UDLD via real LLC/SNAP dispatch
+  - l2-trap-learn: learn the source MAC of a bridged frame trapped to the CPU by an l2-input-classify session, as an ASIC does
   - iface-loopback: drop and count routed hairpin packets (RIF loopback packet action) whose egress interface equals their ingress interface
+  - drop-reason-stats: count drops per SAI drop reason and wire ingress port in /sonic-ext/drop-reason/<REASON>, backing SAI configurable (debug) drop counters
+  - tunnel-encap-ttl: set a fixed, undecremented outer TTL / hop limit on the packets an L3 tunnel encapsulates (SAI pipe TTL model)
+  - subnet-decap: decapsulate IP-in-IP packets whose outer destination and source fall in prefixes, on a decap-only tunnel (SAI MP2MP tunnel terms)
 description: "VPP extensions for SONiC features"
 state: experimental
 properties: [API, CLI]
