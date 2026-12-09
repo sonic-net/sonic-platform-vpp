@@ -1020,6 +1020,13 @@ sonic_ext_init (vlib_main_t *vm)
       return error;
   }
 
+  /* And for the subnet decap RPCs (sets subnet_decap_msg_id_base). */
+  {
+    clib_error_t *error = sonic_ext_subnet_decap_api_hookup (vm);
+    if (error)
+      return error;
+  }
+
   /* Register the packet-trim binary API (sets trim_msg_id_base). */
   {
     clib_error_t *error = sonic_ext_trim_api_hookup (vm);
