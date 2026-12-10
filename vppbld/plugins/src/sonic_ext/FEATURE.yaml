@@ -12,6 +12,7 @@ features:
   - drop-reason-stats: count drops per SAI drop reason and wire ingress port in /sonic-ext/drop-reason/<REASON>, backing SAI configurable (debug) drop counters
   - tunnel-encap-ttl: set a fixed, undecremented outer TTL / hop limit on the packets an L3 tunnel encapsulates (SAI pipe TTL model)
   - subnet-decap: decapsulate IP-in-IP packets whose outer destination and source fall in prefixes, on a decap-only tunnel (SAI MP2MP tunnel terms)
+  - isolation-group: SAI isolation groups; a frame received on an interface bound to a group is not bridged out of the group's members (MC-LAG peer-link isolation)
 description: "VPP extensions for SONiC features"
 state: experimental
 properties: [API, CLI]
