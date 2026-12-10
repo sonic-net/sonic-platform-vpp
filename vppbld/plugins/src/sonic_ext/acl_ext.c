@@ -148,7 +148,8 @@ sonic_acl_mirror_clone (vlib_main_t *vm, vnet_main_t *vnm, vlib_buffer_t *b,
 
 static int
 sonic_acl_ext_action (vlib_main_t *vm, vlib_buffer_t *b, u32 ext_index,
-		      u32 sw_if_index, int is_input, int action)
+		      u32 sw_if_index, int is_input, int action,
+		      const acl_ext_pkt_t *pkt)
 {
   const sonic_acl_ext_entry_t *e = sonic_acl_ext_get (ext_index);
   vnet_main_t *vnm = vnet_get_main ();

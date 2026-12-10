@@ -4,13 +4,14 @@
 Rules carry a SONiC extension through sonic_acl_add_replace and are matched
 by the ACL plugin's rule extension hooks (patch 0016). Covers VLAN
 collisions and masks on the hash path, inherited ingress-port scope on
-bridged sub-interfaces, hash/linear lookup selection, bind-time validation
-and the dump.
+bridged sub-interfaces, hash/linear lookup selection, tuplemerge collision
+splits, bind-time validation and the dump.
 """
 
 import os
 import re
 import unittest
+from ipaddress import ip_address, ip_network
 
 from scapy.layers.inet import IP, UDP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
@@ -32,11 +33,8 @@ VNET_API_ERROR_FEATURE_DISABLED = -30
 VNET_API_ERROR_UNSUPPORTED = -126
 
 
-@unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
-@unittest.skipIf("linux-cp" in config.excluded_plugins, "Exclude linux-cp plugin tests")
-@unittest.skipIf("sonic_ext" in config.excluded_plugins, "Exclude sonic-ext plugin tests")
-class TestSonicAclExt(VppTestCase):
-    """SONiC ACL extension qualifiers and hash/linear lookup selection."""
+class SonicAclExtCase(VppTestCase):
+    """Shared setup and helpers for the SONiC ACL extension tests."""
 
     vpp_worker_count = 0
     extra_vpp_plugin_config = [
@@ -180,12 +178,12 @@ class TestSonicAclExt(VppTestCase):
                  vtr_op=3, push_dot1q=not dot1ad)
         return child.sw_if_index
 
-    def rule(self, vlan=0, mask=0, action=1, ipv6=False, in_port=None):
+    def rule(self, vlan=0, mask=0, action=1, ipv6=False, in_port=None, src=None):
         flags = (SONIC_ACL_EXT_OUTER_VLAN if mask else 0) | \
                 (SONIC_ACL_EXT_IN_PORT if in_port is not None else 0)
         return dict(
             rule=dict(is_permit=action,
-                      src_prefix="::/0" if ipv6 else "0.0.0.0/0",
+                      src_prefix=src or ("::/0" if ipv6 else "0.0.0.0/0"),
                       dst_prefix="::/0" if ipv6 else "0.0.0.0/0", proto=0,
                       srcport_or_icmptype_last=65535,
                       dstport_or_icmpcode_last=65535),
@@ -208,7 +206,7 @@ class TestSonicAclExt(VppTestCase):
         return self.api.sonic_acl_dump(acl_index=acl)[0].r[rule].ext
 
     def packet(self, ipv6=False, tags=(), dot1ad=False, fragment=False,
-               routed=False):
+               routed=False, src=None):
         packet = Ether(src="02:00:00:00:10:01",
                        dst="02:00:00:00:00:01" if routed else "02:00:00:00:10:02")
         for i, vlan in enumerate(tags):
@@ -224,6 +222,8 @@ class TestSonicAclExt(VppTestCase):
             packet /= Raw(b"fragment payload" * 4)
         else:
             packet /= UDP(sport=12345, dport=23456) / Raw(b"ACL VLAN regression" * 3)
+        if src:
+            packet[IPv6 if ipv6 else IP].src = src
         return packet
 
     def transmit(self, packet, expect=1, dst_pg=1):
@@ -256,6 +256,13 @@ class TestSonicAclExt(VppTestCase):
         self.assertEqual(self.counter(acl, rule) - before_rule, 1)
         self.assertEqual(self.hash_hits(acl, rule) - before_hash, int(hashed))
         return captured
+
+
+@unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
+@unittest.skipIf("linux-cp" in config.excluded_plugins, "Exclude linux-cp plugin tests")
+@unittest.skipIf("sonic_ext" in config.excluded_plugins, "Exclude sonic-ext plugin tests")
+class TestSonicAclExt(SonicAclExtCase):
+    """SONiC ACL extension qualifiers and hash/linear lookup selection."""
 
     def test_hash_collisions_masks_wildcard_and_fragments(self):
         """VLAN collisions, wildcard/masked matches, and fragment fallback."""
@@ -503,11 +510,76 @@ class TestSonicAclExt(VppTestCase):
 @unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
 @unittest.skipIf("linux-cp" in config.excluded_plugins, "Exclude linux-cp plugin tests")
 @unittest.skipIf("sonic_ext" in config.excluded_plugins, "Exclude sonic-ext plugin tests")
+class TestSonicAclExtSplit(SonicAclExtCase):
+    """Tuplemerge collision splits over extended rules."""
+
+    extra_vpp_config = ["acl-plugin", "{", "tuple", "merge", "split",
+                        "threshold", "2", "}"]
+
+    # source prefix, VLAN (None = any), ingress pg index (None = any), action
+    RULES = (("192.0.0.0/16", 300, None, 1),
+             ("192.0.0.0/20", 200, None, 0),
+             ("192.0.2.0/24", 100, 2, 1),
+             ("192.0.2.0/28", 100, None, 0),
+             ("192.0.2.2/32", None, None, 1),
+             ("192.0.2.0/24", None, None, 1))
+
+    def first_match(self, vlan, src):
+        for index, (prefix, rule_vlan, in_port, action) in enumerate(self.RULES):
+            if (ip_address(src) in ip_network(prefix) and
+                    rule_vlan in (None, vlan) and in_port in (None, 0)):
+                return index, action
+        return None, 0
+
+    def mask_types(self, acl):
+        dump = self.cli("show acl-plugin tables applied")
+        return set(re.findall(
+            rf"\bacl\s+{acl}\s+rule\s+\d+\b[^\n]*\bmask type index:\s*(\d+)", dump))
+
+    def test_collision_split_matches_linear_lookup(self):
+        """A split moves VLAN and ingress-port rules without changing a result."""
+        self.bridge(self.pgs[:2])
+        acl = self.acl([
+            self.rule(vlan or 0, 0xfff if vlan else 0, action,
+                      in_port=None if in_port is None else self.pgs[in_port],
+                      src=prefix)
+            for prefix, vlan, in_port, action in self.RULES])
+        self.bind(self.pgs[0], acl)
+        # Every longer prefix fits the /16 rule's relaxed mask type and
+        # collides there until split_partition () narrows the mask.
+        self.assertGreater(len(self.mask_types(acl)), 1,
+                           self.cli("show acl-plugin tables applied"))
+        n_rules = len(self.RULES)
+        for vlan, src in ((100, "192.0.2.2"), (200, "192.0.2.2"),
+                          (300, "192.0.2.2"), (400, "192.0.2.2"),
+                          (100, "192.0.2.20"), (200, "192.0.5.1"),
+                          (300, "192.0.200.1"), (100, "192.0.200.1"),
+                          (100, "10.0.0.1")):
+            self.bridge(self.pgs[:2], vlan=vlan)
+            rule, action = self.first_match(vlan, src)
+            expected = [int(i == rule) for i in range(n_rules)]
+            for hashed in (1, 0):
+                self.cli(f"set acl-plugin use-hash-acl-matching {hashed}")
+                before = [self.counter(acl, i) for i in range(n_rules)]
+                before_hash = self.hash_hits(acl, rule) if rule is not None else 0
+                self.transmit(self.packet(src=src), expect=action)
+                after = [self.counter(acl, i) for i in range(n_rules)]
+                self.assertEqual([a - b for a, b in zip(after, before)], expected,
+                                 (vlan, src, hashed))
+                if rule is not None:
+                    self.assertEqual(self.hash_hits(acl, rule) - before_hash, hashed,
+                                     (vlan, src, hashed))
+        self.cli("set acl-plugin use-hash-acl-matching 1")
+
+
+@unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
+@unittest.skipIf("linux-cp" in config.excluded_plugins, "Exclude linux-cp plugin tests")
+@unittest.skipIf("sonic_ext" in config.excluded_plugins, "Exclude sonic-ext plugin tests")
 class TestSonicAclExtDisabled(VppTestCase):
     """sonic-ext { acl-ext off }: only rules without an extension."""
 
     vpp_worker_count = 0
-    extra_vpp_plugin_config = TestSonicAclExt.extra_vpp_plugin_config
+    extra_vpp_plugin_config = SonicAclExtCase.extra_vpp_plugin_config
     extra_vpp_config = ["sonic-ext", "{", "acl-ext", "off", "}"]
 
     def test_extension_rules_rejected(self):

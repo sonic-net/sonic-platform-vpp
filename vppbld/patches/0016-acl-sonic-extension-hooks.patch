@@ -390,10 +390,10 @@ index 98ed735ef..f9f88cdcf 100644
  #endif
 diff --git a/src/plugins/acl/acl_ext.h b/src/plugins/acl/acl_ext.h
 new file mode 100644
-index 000000000..a096bdc64
+index 000000000..9860649a4
 --- /dev/null
 +++ b/src/plugins/acl/acl_ext.h
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,111 @@
 +/*
 + * SPDX-License-Identifier: Apache-2.0
 + *
@@ -464,9 +464,12 @@ index 000000000..a096bdc64
 +  int (*match) (u32 ext_index, const fa_5tuple_t *tuple,
 +		const acl_ext_pkt_t *pkt);
 +
-+  /* Returns the final action: 0 deny, non-zero permit. */
++  /* Returns the final action: 0 deny, non-zero permit. pkt is the packet's
++   * fill () data, never NULL (valid == 0 if fill () didn't run), and only
++   * valid for the duration of the call. */
 +  int (*action) (vlib_main_t *vm, vlib_buffer_t *b, u32 ext_index,
-+		 u32 sw_if_index, int is_input, int action);
++		 u32 sw_if_index, int is_input, int action,
++		 const acl_ext_pkt_t *pkt);
 +
 +  /* May set mask and match bits only in native fields and in bytes where
 +   * the upstream mask is 0. Returns an opaque layout ID for borrowed bytes,
@@ -503,7 +506,7 @@ index 000000000..a096bdc64
 +
 +#endif /* included_acl_ext_h */
 diff --git a/src/plugins/acl/dataplane_node.c b/src/plugins/acl/dataplane_node.c
-index 471228726..8c7d90a25 100644
+index 471228726..86855e59e 100644
 --- a/src/plugins/acl/dataplane_node.c
 +++ b/src/plugins/acl/dataplane_node.c
 @@ -149,6 +149,36 @@ fill_5tuple_xN (int vector_sz, acl_main_t * am, int is_ip6, int is_input,
@@ -634,7 +637,7 @@ index 471228726..8c7d90a25 100644
  	      int is_match = acl_plugin_match_5tuple_inline (am, lc_index0,
  							     (fa_5tuple_opaque_t *) & fa_5tuple[0], is_ip6,
  							     &action,
-@@ -468,6 +517,20 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+@@ -468,6 +517,21 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
  							     &match_acl_in_index,
  							     &match_rule_index,
  							     &trace_bitmap);
@@ -649,13 +652,14 @@ index 471228726..8c7d90a25 100644
 +		      if (PREDICT_FALSE (r->ext_flags & ACL_EXT_F_ACTION))
 +			action = am->ext_hooks.action (vm, b[0], r->ext_index,
 +						       sw_if_index[0],
-+						       is_input, action);
++						       is_input, action,
++						       &ext_pkt[0]);
 +		    }
 +		}
  	      if (PREDICT_FALSE
  		  (is_match && am->interface_acl_counters_enabled))
  		{
-@@ -563,6 +626,7 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+@@ -563,6 +627,7 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
  	  fa_5tuple++;
  	  sw_if_index++;
  	  hash++;
