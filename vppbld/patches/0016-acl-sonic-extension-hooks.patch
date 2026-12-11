@@ -1,0 +1,1085 @@
+From: SONiC-VPP maintainers
+Subject: [PATCH] acl: generic rule extension hooks for an external owner
+
+Let one platform plugin attach an opaque extension index to individual ACL
+rules and register callbacks that the ACL plugin invokes at fixed points:
+
+- fill (): once per packet, before matching, in lookup contexts whose rules
+  read per-packet extension fields. The result lives in a per-worker,
+  cache-line sized acl_ext_pkt_t array next to the 5-tuples.
+- match (): per candidate rule, in both the hash collision verifier and the
+  linear matcher.
+- action (): on the winning rule after a rule lookup; returns the final
+  action and may clone or modify the packet.
+- hash_mask () / hash_fill (): add native key bits, or bits borrowed from
+  bytes the rule's upstream mask leaves at 0 under an opaque layout ID.
+  Tuplemerge only shares a mask type between rules with the same layout,
+  and fills borrowed bytes on the temporary lookup key only.
+- validate_bind () / release () / format (): bind-time checks, extension
+  lifetime and "show acl-plugin acl" output.
+
+The owner resolves acl_ext_register (), acl_ext_add_list () and
+acl_ext_get_list () with vlib_get_plugin_symbol (). acl_add_list () becomes
+a wrapper around acl_ext_add_list () with no extensions, so the upstream
+API is unchanged. Contexts that contain qualifier rules skip the session
+cache, and a context may not mix ACL_EXT_F_NO_REFLECT rules with
+permit+reflect rules. With no owner registered no rule can carry an
+extension and the plugin behaves as upstream.
+
+diff --git a/src/plugins/acl/CMakeLists.txt b/src/plugins/acl/CMakeLists.txt
+index 1bb60d94f..a91731c29 100644
+--- a/src/plugins/acl/CMakeLists.txt
++++ b/src/plugins/acl/CMakeLists.txt
+@@ -35,6 +35,7 @@ add_vpp_plugin(acl
+   exports.h
+   exported_types.h
+   acl.h
++  acl_ext.h
+   fa_node.h
+   public_inlines.h
+   types.h
+diff --git a/src/plugins/acl/acl.c b/src/plugins/acl/acl.c
+index 6724f503b..6f46b66c3 100644
+--- a/src/plugins/acl/acl.c
++++ b/src/plugins/acl/acl.c
+@@ -177,6 +177,8 @@ acl_print_acl_x (acl_vector_print_func_t vpr, vlib_main_t * vm,
+ 	    format (out0, " tcpflags %d mask %d", r->tcp_flags_value,
+ 		    r->tcp_flags_mask);
+ 	}
++      if (r->ext_index != ~0 && am->ext_hooks.format)
++	out0 = format (out0, " %U", am->ext_hooks.format, r->ext_index);
+       out0 = format (out0, "\n");
+       vpr (vm, out0);
+     }
+@@ -300,9 +302,93 @@ acl_api_invalid_prefix (const vl_api_prefix_t * prefix)
+   return (!valid_af) || ip_prefix_decode2 (prefix, &ip_prefix);
+ }
+ 
+-static int
+-acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+-	      u32 * acl_list_index, u8 * tag)
++/*
++ * Rule extension checks for binding acl_indices to one lookup context, with
++ * the rules of replace_index taken from replace_rules. A context may not
++ * mix ACL_EXT_F_NO_REFLECT or ACL_EXT_F_MATCH rules with permit+reflect
++ * rules: such a context skips the session cache, so every reflect hit
++ * would add the flow's session again. An
++ * interface binding (sw_if_index != ~0) is validated by the owner for every
++ * rule with an extension. ACLs that don't exist are left to the caller.
++ */
++int
++acl_ext_validate_acl_vec (acl_main_t * am, u32 * acl_indices,
++			  u32 replace_index, acl_rule_t * replace_rules,
++			  u32 sw_if_index, int is_input)
++{
++  int has_no_reflect = 0, has_reflect = 0;
++  u32 *pacln;
++  acl_rule_t *r, *rules;
++
++  if (!am->ext_registered)
++    return 0;
++  vec_foreach (pacln, acl_indices)
++  {
++    if (*pacln != replace_index && pool_is_free_index (am->acls, *pacln))
++      continue;
++    acl_list_t *a = am->acls + *pacln;
++    if (*pacln == replace_index)
++      rules = replace_rules;
++    else if (a->ext_flags)
++      rules = a->rules;
++    else
++      {
++	/* no extension: only a reflect rule matters, which needs a scan */
++	vec_foreach (r, a->rules) has_reflect |= r->is_permit == 2;
++	continue;
++      }
++    vec_foreach (r, rules)
++    {
++      has_reflect |= r->is_permit == 2;
++      if (r->ext_index == ~0)
++	continue;
++      has_no_reflect |=
++	(r->ext_flags & (ACL_EXT_F_NO_REFLECT | ACL_EXT_F_MATCH)) != 0;
++      if (sw_if_index != ~0 && am->ext_hooks.validate_bind)
++	{
++	  int rv = am->ext_hooks.validate_bind (r->ext_index, sw_if_index,
++						is_input);
++	  if (rv)
++	    return rv;
++	}
++    }
++  }
++  return has_no_reflect && has_reflect ? VNET_API_ERROR_UNSUPPORTED : 0;
++}
++
++static void
++acl_ext_release_rules (acl_main_t * am, acl_rule_t * rules)
++{
++  acl_rule_t *r;
++  vec_foreach (r, rules)
++  {
++    if (r->ext_index != ~0 && am->ext_hooks.release)
++      am->ext_hooks.release (r->ext_index);
++  }
++}
++
++__clib_export int
++acl_ext_register (const acl_ext_hooks_t * hooks)
++{
++  acl_main_t *am = &acl_main;
++  if (am->ext_registered)
++    return -1;
++  if (!hooks->match || !hooks->fill || !hooks->action || !hooks->hash_mask
++      || !hooks->hash_fill)
++    return VNET_API_ERROR_INVALID_VALUE;
++  am->ext_hooks = *hooks;
++  am->ext_registered = 1;
++  return 0;
++}
++
++/*
++ * acl_add_list () with per-rule extensions. On success the ACL plugin owns
++ * the ext_index values and hands each back to release () when its rule goes
++ * away; on failure they stay with the caller. ext == NULL is a plain add.
++ */
++__clib_export int
++acl_ext_add_list (u32 count, vl_api_acl_rule_t rules[],
++		  const acl_ext_rule_t ext[], u32 * acl_list_index, u8 * tag)
+ {
+   acl_main_t *am = &acl_main;
+   acl_list_t *a;
+@@ -310,6 +396,9 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+   acl_rule_t *acl_new_rules = 0;
+   size_t tag_len;
+   int i;
++  int rv;
++  u8 ext_flags = 0;
++  u16 ext_fields = 0;
+ 
+   tag_len = clib_strnlen ((const char *) tag, sizeof (a->tag));
+   if (tag_len == sizeof (a->tag))
+@@ -334,6 +423,11 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+       if (ntohs (rules[i].dstport_or_icmpcode_first) >
+ 	  ntohs (rules[i].dstport_or_icmpcode_last))
+ 	return VNET_API_ERROR_INVALID_VALUE_2;
++      if (ext && ext[i].ext_index != ~0 && !am->ext_registered)
++	return VNET_API_ERROR_FEATURE_DISABLED;
++      if (ext && ext[i].ext_index == ~0 &&
++	  (ext[i].ext_flags || ext[i].ext_fields))
++	return VNET_API_ERROR_INVALID_VALUE;
+     }
+ 
+   if (*acl_list_index != ~0)
+@@ -376,6 +470,32 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+       r->dst_port_or_code_last = ntohs (rules[i].dstport_or_icmpcode_last);
+       r->tcp_flags_value = rules[i].tcp_flags_value;
+       r->tcp_flags_mask = rules[i].tcp_flags_mask;
++      r->ext_index = ext ? ext[i].ext_index : ~0;
++      r->ext_flags = ext ? ext[i].ext_flags : 0;
++      r->ext_fields = ext ? ext[i].ext_fields : 0;
++      ext_flags |= r->ext_flags;
++      ext_fields |= r->ext_fields;
++    }
++
++  /* a bound ACL is replaced only if every context it is in stays valid */
++  if (~0 != *acl_list_index && *acl_list_index < vec_len (am->lc_index_vec_by_acl))
++    {
++      u32 *lc_index;
++      vec_foreach (lc_index, am->lc_index_vec_by_acl[*acl_list_index])
++      {
++	acl_lookup_context_t *ctx =
++	  pool_elt_at_index (am->acl_lookup_contexts, *lc_index);
++	int is_interface = ctx->context_user_id == am->interface_acl_user_id;
++	rv = acl_ext_validate_acl_vec (am, ctx->acl_indices, *acl_list_index,
++				       acl_new_rules,
++				       is_interface ? ctx->user_val1 : ~0,
++				       ctx->user_val2);
++	if (rv)
++	  {
++	    vec_free (acl_new_rules);
++	    return rv;
++	  }
++      }
+     }
+ 
+   if (~0 == *acl_list_index)
+@@ -391,9 +511,18 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+       a = am->acls + *acl_list_index;
+       /* Get rid of the old rules */
+       if (a->rules)
+-	vec_free (a->rules);
++	{
++	  if (!ext && (a->ext_flags || a->ext_fields))
++	    acl_log_warn ("acl %u: replace drops the rule extensions",
++			  *acl_list_index);
++	  if (am->ext_registered)
++	    acl_ext_release_rules (am, a->rules);
++	  vec_free (a->rules);
++	}
+     }
+   a->rules = acl_new_rules;
++  a->ext_flags = ext_flags;
++  a->ext_fields = ext_fields;
+   memcpy (a->tag, tag, tag_len + 1);
+   if (am->trace_acl > 255)
+     warning_acl_print_acl (am->vlib_main, am, *acl_list_index);
+@@ -407,6 +536,13 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+   return 0;
+ }
+ 
++static int
++acl_add_list (u32 count, vl_api_acl_rule_t rules[],
++	      u32 * acl_list_index, u8 * tag)
++{
++  return acl_ext_add_list (count, rules, 0, acl_list_index, tag);
++}
++
+ static int
+ acl_is_used_by (u32 acl_index, u32 ** foo_index_vec_by_acl)
+ {
+@@ -441,7 +577,11 @@ acl_del_list (u32 acl_list_index)
+   /* now we can delete the ACL itself */
+   a = pool_elt_at_index (am->acls, acl_list_index);
+   if (a->rules)
+-    vec_free (a->rules);
++    {
++      if (am->ext_registered)
++	acl_ext_release_rules (am, a->rules);
++      vec_free (a->rules);
++    }
+   pool_put (am->acls, a);
+   /* acl_list_index is now free, notify the lookup contexts */
+   acl_plugin_lookup_context_notify_acl_change (acl_list_index);
+@@ -644,6 +784,10 @@ acl_interface_set_inout_acl_list (acl_main_t * am, u32 sw_if_index,
+     seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
+   }
+ 
++  rv = acl_ext_validate_acl_vec (am, vec_acl_list_index, ~0, 0, sw_if_index,
++				 is_input);
++  if (rv)
++    goto done;
+ 
+   u32 **pinout_lc_index_by_sw_if_index =
+     is_input ? &am->input_lc_index_by_sw_if_index : &am->
+@@ -1880,13 +2024,23 @@ static void
+ 	    else
+ 	      vec_add1 (out_acl_vec, clib_net_to_host_u32 (mp->acls[i]));
+ 
+-	  rv =
+-	    acl_interface_set_inout_acl_list (am, sw_if_index, 0, out_acl_vec,
+-					      &may_clear_sessions);
+-	  rv = rv
+-	    || acl_interface_set_inout_acl_list (am, sw_if_index, 1,
+-						 in_acl_vec,
+-						 &may_clear_sessions);
++	  /* validate both directions before either binding changes */
++	  rv = acl_ext_validate_acl_vec (am, out_acl_vec, ~0, 0, sw_if_index,
++					 0);
++	  if (!rv)
++	    rv = acl_ext_validate_acl_vec (am, in_acl_vec, ~0, 0,
++					   sw_if_index, 1);
++	  if (!rv)
++	    {
++	      rv =
++		acl_interface_set_inout_acl_list (am, sw_if_index, 0,
++						  out_acl_vec,
++						  &may_clear_sessions);
++	      rv = rv
++		|| acl_interface_set_inout_acl_list (am, sw_if_index, 1,
++						     in_acl_vec,
++						     &may_clear_sessions);
++	    }
+ 	  vec_free (in_acl_vec);
+ 	  vec_free (out_acl_vec);
+ 	}
+@@ -1914,6 +2068,42 @@ copy_acl_rule_to_api_rule (vl_api_acl_rule_t * api_rule, acl_rule_t * r)
+   api_rule->tcp_flags_value = r->tcp_flags_value;
+ }
+ 
++/*
++ * Read back an ACL for the extension owner's dump: rules in API format,
++ * the per-rule ext_index (~0 = none) and the tag, as vectors the caller
++ * frees. Returns VNET_API_ERROR_NO_SUCH_ENTRY for a free index and
++ * VNET_API_ERROR_INVALID_VALUE past the last ACL, so a caller can walk all
++ * ACLs from index 0.
++ */
++__clib_export int
++acl_ext_get_list (u32 acl_list_index, vl_api_acl_rule_t ** rules,
++		  u32 ** ext_index, u8 ** tag)
++{
++  acl_main_t *am = &acl_main;
++  acl_list_t *a;
++  int i;
++
++  if (acl_list_index >= pool_len (am->acls))
++    return VNET_API_ERROR_INVALID_VALUE;
++  if (pool_is_free_index (am->acls, acl_list_index))
++    return VNET_API_ERROR_NO_SUCH_ENTRY;
++  a = pool_elt_at_index (am->acls, acl_list_index);
++  *rules = 0;
++  *ext_index = 0;
++  vec_validate (*rules, vec_len (a->rules));
++  vec_validate (*ext_index, vec_len (a->rules));
++  vec_set_len (*rules, vec_len (a->rules));
++  vec_set_len (*ext_index, vec_len (a->rules));
++  for (i = 0; i < vec_len (a->rules); i++)
++    {
++      clib_memset (&(*rules)[i], 0, sizeof ((*rules)[i]));
++      copy_acl_rule_to_api_rule (&(*rules)[i], &a->rules[i]);
++      (*ext_index)[i] = a->rules[i].ext_index;
++    }
++  *tag = format (0, "%s", a->tag);
++  return 0;
++}
++
+ static void
+ send_acl_details (acl_main_t * am, vl_api_registration_t * reg,
+ 		  acl_list_t * acl, u32 context)
+diff --git a/src/plugins/acl/acl.h b/src/plugins/acl/acl.h
+index 98ed735ef..f9f88cdcf 100644
+--- a/src/plugins/acl/acl.h
++++ b/src/plugins/acl/acl.h
+@@ -24,6 +24,7 @@
+ #include "fa_node.h"
+ #include "hash_lookup_types.h"
+ #include "lookup_context.h"
++#include "acl_ext.h"
+ 
+ #define  ACL_PLUGIN_VERSION_MAJOR 1
+ #define  ACL_PLUGIN_VERSION_MINOR 4
+@@ -72,6 +73,9 @@ typedef struct
+   CLIB_CACHE_LINE_ALIGN_MARK(cacheline0);
+   u8 tag[64];
+   acl_rule_t *rules;
++  /* OR of the rules' ext_flags and ext_fields */
++  u8 ext_flags;
++  u16 ext_fields;
+ } acl_list_t;
+ 
+ typedef struct
+@@ -102,6 +106,8 @@ typedef struct
+   fa_5tuple_t mask;
+   u32 refcount;
+   u8 from_tm;
++  /* rule extension borrowed-byte layout, 0 if none (acl_ext.h) */
++  u16 ext_layout;
+ } ace_mask_type_entry_t;
+ 
+ typedef struct {
+@@ -292,6 +298,11 @@ typedef struct {
+   vlib_combined_counter_main_t *combined_acl_counters;
+   /* enable/disable ACL counters for interface processing */
+   u32 interface_acl_counters_enabled;
++  /* rule extension owner callbacks, valid when ext_registered */
++  acl_ext_hooks_t ext_hooks;
++  u8 ext_registered;
++  /* lookup contexts with a non-zero ext_flags or ext_fields */
++  u32 ext_n_contexts;
+ } acl_main_t;
+ 
+ #define acl_log_err(...) \
+@@ -370,4 +381,9 @@ typedef enum {
+ void aclp_post_session_change_request(acl_main_t *am, u32 target_thread, u32 target_session, acl_fa_sess_req_t request_type);
+ void aclp_swap_wip_and_pending_session_change_requests(acl_main_t *am, u32 target_thread);
+ 
++int acl_ext_validate_acl_vec (acl_main_t *am, u32 *acl_indices,
++			      u32 replace_index, acl_rule_t *replace_rules,
++			      u32 sw_if_index, int is_input);
++void acl_ext_update_context (acl_main_t *am, acl_lookup_context_t *acontext);
++
+ #endif
+diff --git a/src/plugins/acl/acl_ext.h b/src/plugins/acl/acl_ext.h
+new file mode 100644
+index 000000000..9860649a4
+--- /dev/null
++++ b/src/plugins/acl/acl_ext.h
+@@ -0,0 +1,111 @@
++/*
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * ACL rule extension hooks.
++ *
++ * One external owner (a platform plugin) may register a table of callbacks
++ * and attach an opaque extension index to individual ACL rules through
++ * acl_ext_add_list (). The ACL plugin never interprets the extension; it
++ * only calls back into the owner at the points below, each gated by a flag
++ * that is zero for rules without an extension:
++ *
++ *   fill ()          once per packet, before matching, when the packet's
++ *                    lookup context has extension rules that read packet
++ *                    fields (ctx->ext_fields != 0)
++ *   match ()         per candidate rule with ACL_EXT_F_MATCH, in both the
++ *                    hash collision verifier and the linear matcher
++ *   action ()        on the winning rule with ACL_EXT_F_ACTION, after a rule
++ *                    lookup (never for an established-session hit)
++ *   hash_mask ()     at ACL add, per rule with ACL_EXT_F_HASH, to add key
++ *                    bits to the rule's hash mask and match
++ *   hash_fill ()     per packet, per mask type with a non-zero ext_layout,
++ *                    on the temporary lookup key only
++ *   validate_bind () per extended rule, before it is bound to an interface
++ *                    direction (bind, or replacement of a bound ACL)
++ *   release ()       per extended rule freed by any ACL replace or delete
++ *   format ()        per extended rule in "show acl-plugin acl"
++ *
++ * With no owner registered, no rule can carry an extension and the plugin
++ * behaves as upstream.
++ */
++
++#ifndef included_acl_ext_h
++#define included_acl_ext_h
++
++#include <vlib/vlib.h>
++#include "fa_node.h"
++
++/* acl_rule_t.ext_flags: which callbacks a rule needs */
++/* qualifier: fill () + match (); implies ACL_EXT_F_NO_REFLECT */
++#define ACL_EXT_F_MATCH	     (1 << 0)
++#define ACL_EXT_F_ACTION     (1 << 1) /* post-match action: action () */
++#define ACL_EXT_F_HASH	     (1 << 2) /* hash key bits: hash_mask () */
++#define ACL_EXT_F_NO_REFLECT (1 << 3) /* never in a context with reflect */
++
++/* acl_ext_pkt_t.acl_flags, read by the ACL plugin */
++/* The hash key can't express this packet's qualifiers; use linear matching */
++#define ACL_EXT_PKT_F_FORCE_LINEAR (1 << 0)
++/* Set by the ACL plugin after fill (): skip the session cache */
++#define ACL_EXT_PKT_F_NO_SESSION (1 << 15)
++
++/* acl_ext_pkt_t, the per-packet extension data, is defined in fa_node.h */
++
++/* Per-rule extension passed to acl_ext_add_list () */
++typedef struct
++{
++  u32 ext_index;  /* ~0 = none; owner-defined index */
++  u8 ext_flags;	  /* ACL_EXT_F_* */
++  u16 ext_fields; /* owner-defined per-packet fields read by match () */
++} acl_ext_rule_t;
++
++typedef struct
++{
++  void (*fill) (vlib_buffer_t *b, u32 sw_if_index, int is_input,
++		int is_l2_path, int is_ip6, u16 ctx_fields,
++		acl_ext_pkt_t *pkt);
++
++  /* pkt is NULL for callers outside the ACL dataplane. Non-zero matches. */
++  int (*match) (u32 ext_index, const fa_5tuple_t *tuple,
++		const acl_ext_pkt_t *pkt);
++
++  /* Returns the final action: 0 deny, non-zero permit. pkt is the packet's
++   * fill () data, never NULL (valid == 0 if fill () didn't run), and only
++   * valid for the duration of the call. */
++  int (*action) (vlib_main_t *vm, vlib_buffer_t *b, u32 ext_index,
++		 u32 sw_if_index, int is_input, int action,
++		 const acl_ext_pkt_t *pkt);
++
++  /* May set mask and match bits only in native fields and in bytes where
++   * the upstream mask is 0. Returns an opaque layout ID for borrowed bytes,
++   * 0 if none were borrowed. */
++  u16 (*hash_mask) (u32 ext_index, int is_ip6, fa_5tuple_t *mask,
++		    fa_5tuple_t *match);
++
++  /* Writes the packet's values into the borrowed bytes of the temporary
++   * key, masked by mask. Returns 0 to skip the mask type. */
++  int (*hash_fill) (const acl_ext_pkt_t *pkt, u16 ext_layout, int is_ip6,
++		    const fa_5tuple_t *mask, fa_5tuple_t *key);
++
++  /* Non-zero rejects binding this rule to the interface direction. */
++  int (*validate_bind) (u32 ext_index, u32 sw_if_index, int is_input);
++
++  void (*release) (u32 ext_index);
++
++  /* format (s, ext_index) */
++  u8 *(*format) (u8 *s, va_list *args);
++} acl_ext_hooks_t;
++
++struct _vl_api_acl_rule;
++
++/* Exported by acl_plugin.so; resolve with vlib_get_plugin_symbol (). */
++typedef int (*acl_ext_register_fn_t) (const acl_ext_hooks_t *hooks);
++typedef int (*acl_ext_add_list_fn_t) (u32 count,
++				      struct _vl_api_acl_rule *rules,
++				      const acl_ext_rule_t ext[],
++				      u32 *acl_list_index, u8 *tag);
++/* NO_SUCH_ENTRY for a free index, INVALID_VALUE past the last ACL */
++typedef int (*acl_ext_get_list_fn_t) (u32 acl_list_index,
++				      struct _vl_api_acl_rule **rules,
++				      u32 **ext_index, u8 **tag);
++
++#endif /* included_acl_ext_h */
+diff --git a/src/plugins/acl/dataplane_node.c b/src/plugins/acl/dataplane_node.c
+index 471228726..86855e59e 100644
+--- a/src/plugins/acl/dataplane_node.c
++++ b/src/plugins/acl/dataplane_node.c
+@@ -149,6 +149,36 @@ fill_5tuple_xN (int vector_sz, acl_main_t * am, int is_ip6, int is_input,
+ 		     is_input, is_l2_path, &out_fa_5tuple[ii]);
+ }
+ 
++/*
++ * Rule extension per-packet data (acl_ext.h): reset the entry, mark packets
++ * of contexts with qualifiers so they skip the session cache, and let the
++ * owner fill () the fields the context's rules read.
++ */
++always_inline void
++acl_ext_fill_xN (int vector_sz, acl_main_t * am, int is_ip6, int is_input,
++		 int is_l2_path, vlib_buffer_t ** b, u32 * sw_if_index,
++		 fa_5tuple_t * fa_5tuple, acl_ext_pkt_t * ext_pkt)
++{
++  u32 *lc_index_by_sw_if_index = is_input ?
++    am->input_lc_index_by_sw_if_index : am->output_lc_index_by_sw_if_index;
++  int ii;
++  for (ii = 0; ii < vector_sz; ii++)
++    {
++      acl_lookup_context_t *ctx =
++	pool_elt_at_index (am->acl_lookup_contexts,
++			   lc_index_by_sw_if_index[sw_if_index[ii]]);
++      ext_pkt[ii].valid = 0;
++      ext_pkt[ii].acl_flags = 0;
++      if (PREDICT_FALSE (ctx->ext_fields))
++	am->ext_hooks.fill (b[ii], sw_if_index[ii], is_input, is_l2_path,
++			    is_ip6, ctx->ext_fields, &ext_pkt[ii]);
++      if (PREDICT_FALSE (ext_pkt[ii].acl_flags & ACL_EXT_PKT_F_FORCE_LINEAR))
++	fa_5tuple[ii].pkt.ext_force_linear = 1;
++      if (PREDICT_FALSE (ctx->ext_flags & ACL_EXT_F_MATCH))
++	ext_pkt[ii].acl_flags |= ACL_EXT_PKT_F_NO_SESSION;
++    }
++}
++
+ always_inline void
+ make_session_hash_xN (int vector_sz, acl_main_t * am, int is_ip6,
+ 		      u32 * sw_if_index, fa_5tuple_t * fa_5tuple,
+@@ -236,6 +266,8 @@ acl_fa_node_common_prepare_fn (vlib_main_t * vm,
+   u32 *sw_if_index;
+   fa_5tuple_t *fa_5tuple;
+   u64 *hash;
++  acl_ext_pkt_t *ext_pkt;
++  int ext_on = am->ext_n_contexts != 0;
+ 
+ 
+ 
+@@ -247,6 +279,7 @@ acl_fa_node_common_prepare_fn (vlib_main_t * vm,
+   sw_if_index = pw->sw_if_indices;
+   fa_5tuple = pw->fa_5tuples;
+   hash = pw->hashes;
++  ext_pkt = pw->ext_pkts;
+ 
+ 
+   /*
+@@ -275,6 +308,9 @@ acl_fa_node_common_prepare_fn (vlib_main_t * vm,
+       get_sw_if_index_xN (vec_sz, is_input, b, sw_if_index);
+       fill_5tuple_xN (vec_sz, am, is_ip6, is_input, is_l2_path, &b[0],
+ 		      &sw_if_index[0], &fa_5tuple[0]);
++      if (PREDICT_FALSE (ext_on))
++	acl_ext_fill_xN (vec_sz, am, is_ip6, is_input, is_l2_path, &b[0],
++			 &sw_if_index[0], &fa_5tuple[0], &ext_pkt[0]);
+       if (with_stateful_datapath)
+ 	make_session_hash_xN (vec_sz, am, is_ip6, &sw_if_index[0],
+ 			      &fa_5tuple[0], &hash[0]);
+@@ -285,6 +321,7 @@ acl_fa_node_common_prepare_fn (vlib_main_t * vm,
+       b += vec_sz;
+       sw_if_index += vec_sz;
+       hash += vec_sz;
++      ext_pkt += vec_sz;
+     }
+ 
+   while (n_left > 0)
+@@ -294,6 +331,9 @@ acl_fa_node_common_prepare_fn (vlib_main_t * vm,
+       get_sw_if_index_xN (vec_sz, is_input, b, sw_if_index);
+       fill_5tuple_xN (vec_sz, am, is_ip6, is_input, is_l2_path, &b[0],
+ 		      &sw_if_index[0], &fa_5tuple[0]);
++      if (PREDICT_FALSE (ext_on))
++	acl_ext_fill_xN (vec_sz, am, is_ip6, is_input, is_l2_path, &b[0],
++			 &sw_if_index[0], &fa_5tuple[0], &ext_pkt[0]);
+       if (with_stateful_datapath)
+ 	make_session_hash_xN (vec_sz, am, is_ip6, &sw_if_index[0],
+ 			      &fa_5tuple[0], &hash[0]);
+@@ -304,6 +344,7 @@ acl_fa_node_common_prepare_fn (vlib_main_t * vm,
+       b += vec_sz;
+       sw_if_index += vec_sz;
+       hash += vec_sz;
++      ext_pkt += vec_sz;
+     }
+ }
+ 
+@@ -332,6 +373,8 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+   u32 *sw_if_index;
+   fa_5tuple_t *fa_5tuple;
+   u64 *hash;
++  acl_ext_pkt_t *ext_pkt;
++  int ext_on = am->ext_n_contexts != 0;
+   /* for the delayed counters */
+   u32 saved_matched_acl_index = 0;
+   u32 saved_matched_ace_index = 0;
+@@ -347,6 +390,7 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+   sw_if_index = pw->sw_if_indices;
+   fa_5tuple = pw->fa_5tuples;
+   hash = pw->hashes;
++  ext_pkt = pw->ext_pkts;
+ 
+   /*
+    * Now the "hard" work of session lookups and ACL lookups for new sessions.
+@@ -401,7 +445,10 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+ 		}
+ 	      /* fallthrough */
+ 	    case 1:
+-	      if (f_sess_id.as_u64 != ~0ULL)
++	      /* a cached session doesn't remember extension qualifiers */
++	      if (f_sess_id.as_u64 != ~0ULL &&
++		  PREDICT_TRUE (!(ext_on && (ext_pkt[0].acl_flags &
++					     ACL_EXT_PKT_F_NO_SESSION))))
+ 		{
+ 		  if (node_trace_on)
+ 		    {
+@@ -461,6 +508,8 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+ 		  am->output_lc_index_by_sw_if_index[sw_if_index[0]];
+ 
+ 	      action = 0;	/* deny by default */
++	      if (PREDICT_FALSE (ext_on))
++		pw->ext_cur_pkt = &ext_pkt[0];
+ 	      int is_match = acl_plugin_match_5tuple_inline (am, lc_index0,
+ 							     (fa_5tuple_opaque_t *) & fa_5tuple[0], is_ip6,
+ 							     &action,
+@@ -468,6 +517,21 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+ 							     &match_acl_in_index,
+ 							     &match_rule_index,
+ 							     &trace_bitmap);
++	      if (PREDICT_FALSE (ext_on))
++		{
++		  pw->ext_cur_pkt = 0;
++		  if (is_match)
++		    {
++		      acl_rule_t *r =
++			vec_elt_at_index (am->acls[match_acl_in_index].rules,
++					  match_rule_index);
++		      if (PREDICT_FALSE (r->ext_flags & ACL_EXT_F_ACTION))
++			action = am->ext_hooks.action (vm, b[0], r->ext_index,
++						       sw_if_index[0],
++						       is_input, action,
++						       &ext_pkt[0]);
++		    }
++		}
+ 	      if (PREDICT_FALSE
+ 		  (is_match && am->interface_acl_counters_enabled))
+ 		{
+@@ -563,6 +627,7 @@ acl_fa_inner_node_fn (vlib_main_t * vm,
+ 	  fa_5tuple++;
+ 	  sw_if_index++;
+ 	  hash++;
++	  ext_pkt++;
+ 	  n_left -= 1;
+ 	}
+     }
+diff --git a/src/plugins/acl/fa_node.h b/src/plugins/acl/fa_node.h
+index 699df7923..e84fd41bd 100644
+--- a/src/plugins/acl/fa_node.h
++++ b/src/plugins/acl/fa_node.h
+@@ -34,7 +34,9 @@ typedef union {
+     u8 l4_valid:1;
+     u8 is_nonfirst_fragment:1;
+     u8 is_ip6:1;
+-    u8 flags_reserved:4;
++    /* rule extension asked for linear matching (ACL_EXT_PKT_F_FORCE_LINEAR) */
++    u8 ext_force_linear:1;
++    u8 flags_reserved:3;
+   };
+ } fa_packet_info_t;
+ 
+@@ -165,6 +167,22 @@ CT_ASSERT_EQUAL(fa_5tuple_opaque_t_must_match_5tuple, sizeof(fa_5tuple_opaque_t)
+ 
+ #define FA_SESSION_BOGUS_INDEX ~0
+ 
++#define ACL_EXT_PKT_DATA_BYTES 60
++
++/*
++ * Per-packet rule extension data, one cache line (see acl_ext.h). The
++ * extension owner defines valid and data; the ACL plugin reads acl_flags
++ * and clears valid and acl_flags before the owner's fill ().
++ */
++typedef struct acl_ext_pkt_
++{
++  u16 valid;
++  u16 acl_flags;
++  u8 data[ACL_EXT_PKT_DATA_BYTES];
++} acl_ext_pkt_t;
++
++STATIC_ASSERT (sizeof (acl_ext_pkt_t) == 64, "acl_ext_pkt_t must be 64 bytes");
++
+ typedef struct {
+   /* The pool of sessions managed by this worker */
+   fa_session_t *fa_sessions_pool;
+@@ -231,6 +249,13 @@ typedef struct {
+   fa_5tuple_t fa_5tuples[VLIB_FRAME_SIZE];
+   u64 hashes[VLIB_FRAME_SIZE];
+   u16 nexts[VLIB_FRAME_SIZE];
++  /*
++   * Rule extension data of the packet being matched, or NULL outside the
++   * ACL dataplane nodes (exported matcher callers), see acl_ext.h.
++   */
++  const acl_ext_pkt_t *ext_cur_pkt;
++  CLIB_CACHE_LINE_ALIGN_MARK (ext_pkts_start);
++  acl_ext_pkt_t ext_pkts[VLIB_FRAME_SIZE];
+ 
+ } acl_fa_per_worker_data_t;
+ 
+diff --git a/src/plugins/acl/hash_lookup.c b/src/plugins/acl/hash_lookup.c
+index 3f6fce060..54e38abb9 100644
+--- a/src/plugins/acl/hash_lookup.c
++++ b/src/plugins/acl/hash_lookup.c
+@@ -84,15 +84,13 @@ first_mask_contains_second_mask(int is_ip6, fa_5tuple_t * mask1, fa_5tuple_t * m
+     }
+   else
+     {
+-      /* check the pads, both masks must have it 0 */
+-      u32 padcheck = 0;
++      /* the pads hold only extension borrowed bits; compare as a subset */
+       int i;
+       for (i=0; i<6; i++) {
+-        padcheck |= mask1->l3_zero_pad[i];
+-        padcheck |= mask2->l3_zero_pad[i];
++        if ((mask1->l3_zero_pad[i] & mask2->l3_zero_pad[i]) !=
++            mask1->l3_zero_pad[i])
++          return 0;
+       }
+-      if (padcheck != 0)
+-        return 0;
+       if ((mask1->ip4_addr[0].as_u32 & mask2->ip4_addr[0].as_u32) !=
+           mask1->ip4_addr[0].as_u32)
+         return 0;
+@@ -245,27 +243,29 @@ relax_tuple(fa_5tuple_t *mask, int is_ip6, int relax2){
+ }
+ 
+ static u32
+-find_mask_type_index(acl_main_t *am, fa_5tuple_t *mask)
++find_mask_type_index(acl_main_t *am, fa_5tuple_t *mask, u16 ext_layout)
+ {
+   ace_mask_type_entry_t *mte;
+   pool_foreach (mte, am->ace_mask_type_pool)
+    {
+-    if(memcmp(&mte->mask, mask, sizeof(*mask)) == 0)
++    if(memcmp(&mte->mask, mask, sizeof(*mask)) == 0 &&
++       mte->ext_layout == ext_layout)
+       return (mte - am->ace_mask_type_pool);
+   }
+   return ~0;
+ }
+ 
+ static u32
+-assign_mask_type_index(acl_main_t *am, fa_5tuple_t *mask)
++assign_mask_type_index(acl_main_t *am, fa_5tuple_t *mask, u16 ext_layout)
+ {
+-  u32 mask_type_index = find_mask_type_index(am, mask);
++  u32 mask_type_index = find_mask_type_index(am, mask, ext_layout);
+   ace_mask_type_entry_t *mte;
+   if(~0 == mask_type_index) {
+     pool_get_aligned (am->ace_mask_type_pool, mte, CLIB_CACHE_LINE_BYTES);
+     mask_type_index = mte - am->ace_mask_type_pool;
+     clib_memcpy_fast(&mte->mask, mask, sizeof(mte->mask));
+     mte->refcount = 0;
++    mte->ext_layout = ext_layout;
+ 
+     /*
+      * We can use only 16 bits, since in the match there is only u16 field.
+@@ -306,7 +306,8 @@ release_mask_type_index(acl_main_t *am, u32 mask_type_index)
+ 
+ 
+ static u32
+-tm_assign_mask_type_index(acl_main_t *am, fa_5tuple_t *mask, int is_ip6, u32 lc_index)
++tm_assign_mask_type_index(acl_main_t *am, fa_5tuple_t *mask, u16 ext_layout,
++                          int is_ip6, u32 lc_index)
+ {
+ 	u32 mask_type_index = ~0;
+ 	u32 for_mask_type_index = ~0;
+@@ -322,7 +323,8 @@ tm_assign_mask_type_index(acl_main_t *am, fa_5tuple_t *mask, int is_ip6, u32 lc_
+ 		minfo = vec_elt_at_index((*hash_applied_mask_info_vec), order_index);
+ 		for_mask_type_index = minfo->mask_type_index;
+ 		mte = vec_elt_at_index(am->ace_mask_type_pool, for_mask_type_index);
+-		if(first_mask_contains_second_mask(is_ip6, &mte->mask, mask)){
++		if(mte->ext_layout == ext_layout &&
++		   first_mask_contains_second_mask(is_ip6, &mte->mask, mask)){
+ 			mask_type_index = (mte - am->ace_mask_type_pool);
+ 			lock_mask_type_index(am, mask_type_index);
+ 			break;
+@@ -335,7 +337,7 @@ tm_assign_mask_type_index(acl_main_t *am, fa_5tuple_t *mask, int is_ip6, u32 lc_
+ 		DBG( "TM-assigning mask type index-new one");
+ 		fa_5tuple_t relaxed_mask = *mask;
+ 		relax_tuple(&relaxed_mask, is_ip6, 0);
+-		mask_type_index = assign_mask_type_index(am, &relaxed_mask);
++		mask_type_index = assign_mask_type_index(am, &relaxed_mask, ext_layout);
+ 
+ 		hash_applied_mask_info_t **hash_applied_mask_info_vec = vec_elt_at_index(am->hash_applied_mask_info_vec_by_lc_index, lc_index);
+ 
+@@ -584,10 +586,12 @@ assign_mask_type_index_to_pae(acl_main_t *am, u32 lc_index, int is_ip6, applied_
+    */
+   mte = vec_elt_at_index(am->ace_mask_type_pool, ace_info->base_mask_type_index);
+   mask = mte->mask;
++  u16 ext_layout = mte->ext_layout;
+   if (am->use_tuple_merge)
+-    pae->mask_type_index = tm_assign_mask_type_index(am, &mask, is_ip6, lc_index);
++    pae->mask_type_index = tm_assign_mask_type_index(am, &mask, ext_layout,
++                                                     is_ip6, lc_index);
+   else
+-    pae->mask_type_index = assign_mask_type_index(am, &mask);
++    pae->mask_type_index = assign_mask_type_index(am, &mask, ext_layout);
+ }
+ 
+ static void
+@@ -1055,8 +1059,27 @@ void hash_acl_add(acl_main_t *am, int acl_index)
+     ace_info.ace_index = i;
+ 
+     make_mask_and_match_from_rule(&mask, &acl_rules[i], &ace_info);
++    u16 ext_layout = 0;
++    if (PREDICT_FALSE (acl_rules[i].ext_flags & ACL_EXT_F_HASH) &&
++        am->ext_registered)
++      {
++        fa_5tuple_t upstream_mask = mask;
++        ext_layout = am->ext_hooks.hash_mask (acl_rules[i].ext_index,
++                                              acl_rules[i].is_ipv6, &mask,
++                                              &ace_info.match);
++        /* the owner may not touch the context/mask-type key bits */
++        mask.pkt.lc_index = upstream_mask.pkt.lc_index;
++        mask.pkt.mask_type_index_lsb = upstream_mask.pkt.mask_type_index_lsb;
++        u64 *pmask = (u64 *) &mask;
++        u64 *pmatch = (u64 *) &ace_info.match;
++        int j;
++        for (j = 0; j < 6; j++)
++          pmatch[j] &= pmask[j];
++      }
++    mask.pkt.ext_force_linear = 0;
+     mask.pkt.flags_reserved = 0b000;
+-    ace_info.base_mask_type_index = assign_mask_type_index(am, &mask);
++    ace_info.base_mask_type_index = assign_mask_type_index(am, &mask,
++                                                           ext_layout);
+     /* assign the mask type index for matching itself */
+     ace_info.match.pkt.mask_type_index_lsb = ace_info.base_mask_type_index;
+     DBG("ACE: %d mask_type_index: %d", i, ace_info.base_mask_type_index);
+@@ -1130,10 +1153,13 @@ acl_plugin_show_tables_mask_type (void)
+   vlib_cli_output (vm, "Mask-type entries:");
+     pool_foreach (mte, am->ace_mask_type_pool)
+      {
+-      vlib_cli_output(vm, "     %3d: %016llx %016llx %016llx %016llx %016llx %016llx  refcount %d",
++      u8 *ext = mte->ext_layout ? format (0, "  ext-layout %u", mte->ext_layout) : 0;
++      vlib_cli_output(vm, "     %3d: %016llx %016llx %016llx %016llx %016llx %016llx  refcount %d%v",
+ 		    mte - am->ace_mask_type_pool,
+ 		    mte->mask.kv_40_8.key[0], mte->mask.kv_40_8.key[1], mte->mask.kv_40_8.key[2],
+-		    mte->mask.kv_40_8.key[3], mte->mask.kv_40_8.key[4], mte->mask.kv_40_8.value, mte->refcount);
++		    mte->mask.kv_40_8.key[3], mte->mask.kv_40_8.key[4], mte->mask.kv_40_8.value, mte->refcount,
++		    ext);
++      vec_free (ext);
+     }
+ }
+ 
+@@ -1502,7 +1528,10 @@ split_partition(acl_main_t *am, u32 first_index,
+ 	}
+ 
+ 	min_tuple->pkt.is_nonfirst_fragment = 0;
+-        u32 new_mask_type_index = assign_mask_type_index(am, min_tuple);
++	u16 ext_layout = vec_elt_at_index(am->ace_mask_type_pool,
++	                                  coll_mask_type_index)->ext_layout;
++        u32 new_mask_type_index = assign_mask_type_index(am, min_tuple,
++                                                         ext_layout);
+ 
+ 	hash_applied_mask_info_t **hash_applied_mask_info_vec = vec_elt_at_index(am->hash_applied_mask_info_vec_by_lc_index, lc_index);
+ 
+diff --git a/src/plugins/acl/lookup_context.c b/src/plugins/acl/lookup_context.c
+index 219c32ae5..cdd92e5f4 100644
+--- a/src/plugins/acl/lookup_context.c
++++ b/src/plugins/acl/lookup_context.c
+@@ -104,6 +104,8 @@ static int acl_plugin_get_lookup_context_index (u32 acl_user_id, u32 val1, u32 v
+   acontext->context_user_id = acl_user_id;
+   acontext->user_val1 = val1;
+   acontext->user_val2 = val2;
++  acontext->ext_flags = 0;
++  acontext->ext_fields = 0;
+ 
+   u32 new_context_id = acontext - am->acl_lookup_contexts;
+   vec_add1(am->acl_users[acl_user_id].lookup_contexts, new_context_id);
+@@ -162,6 +164,23 @@ apply_acl_vec(u32 lc_index, u32 *acls)
+ }
+ 
+ 
++void
++acl_ext_update_context (acl_main_t *am, acl_lookup_context_t *acontext)
++{
++  int had_ext = acontext->ext_flags || acontext->ext_fields;
++  u32 *pacln;
++  acontext->ext_flags = 0;
++  acontext->ext_fields = 0;
++  vec_foreach (pacln, acontext->acl_indices)
++  {
++    if (pool_is_free_index (am->acls, *pacln))
++      continue;
++    acontext->ext_flags |= am->acls[*pacln].ext_flags;
++    acontext->ext_fields |= am->acls[*pacln].ext_fields;
++  }
++  am->ext_n_contexts += (acontext->ext_flags || acontext->ext_fields) - had_ext;
++}
++
+ static void
+ unapply_acl_vec(u32 lc_index, u32 *acls)
+ {
+@@ -196,6 +215,7 @@ static void acl_plugin_put_lookup_context_index (u32 lc_index)
+   unapply_acl_vec(lc_index, acontext->acl_indices);
+   unlock_acl_vec(lc_index, acontext->acl_indices);
+   vec_free(acontext->acl_indices);
++  acl_ext_update_context (am, acontext);
+   pool_put(am->acl_lookup_contexts, acontext);
+ }
+ 
+@@ -239,6 +259,9 @@ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+       }
+     seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
+   }
++  rv = acl_ext_validate_acl_vec (am, acl_list, ~0, 0, ~0, 0);
++  if (rv)
++    goto done;
+ 
+   acontext = pool_elt_at_index(am->acl_lookup_contexts, lc_index);
+   u32 *old_acl_vector = acontext->acl_indices;
+@@ -247,6 +270,7 @@ static int acl_plugin_set_acl_vec_for_context (u32 lc_index, u32 *acl_list)
+   unapply_acl_vec(lc_index, old_acl_vector);
+   unlock_acl_vec(lc_index, old_acl_vector);
+   lock_acl_vec(lc_index, acontext->acl_indices);
++  acl_ext_update_context (am, acontext);
+   apply_acl_vec(lc_index, acontext->acl_indices);
+ 
+   vec_free(old_acl_vector);
+@@ -265,6 +289,13 @@ void acl_plugin_lookup_context_notify_acl_change(u32 acl_num)
+         /* this is a modification, clean up the older entries */
+         hash_acl_delete(am, acl_num);
+     }
++    if (acl_num < vec_len (am->lc_index_vec_by_acl)) {
++      u32 *lc_index;
++      vec_foreach (lc_index, am->lc_index_vec_by_acl[acl_num]) {
++        acl_ext_update_context (am, pool_elt_at_index (am->acl_lookup_contexts,
++                                                       *lc_index));
++      }
++    }
+     hash_acl_add(am, acl_num);
+   } else {
+     /* this is a deletion notification */
+diff --git a/src/plugins/acl/lookup_context.h b/src/plugins/acl/lookup_context.h
+index 4ff8a9dd9..240fe6b25 100644
+--- a/src/plugins/acl/lookup_context.h
++++ b/src/plugins/acl/lookup_context.h
+@@ -26,6 +26,9 @@ typedef struct {
+   u32 user_val1;
+   /* per-instance user value 2 */
+   u32 user_val2;
++  /* OR of the rule extension flags and fields of the ACLs in acl_indices */
++  u8 ext_flags;
++  u16 ext_fields;
+ } acl_lookup_context_t;
+ 
+ void acl_plugin_lookup_context_notify_acl_change(u32 acl_num);
+diff --git a/src/plugins/acl/public_inlines.h b/src/plugins/acl/public_inlines.h
+index a70e88025..8a4b347b3 100644
+--- a/src/plugins/acl/public_inlines.h
++++ b/src/plugins/acl/public_inlines.h
+@@ -276,6 +276,19 @@ fa_acl_match_port (u16 port, u16 port_first, u16 port_last, int is_ip6)
+   return ((port >= port_first) && (port <= port_last));
+ }
+ 
++/*
++ * Rule extension qualifier (acl_ext.h), for rules with ACL_EXT_F_MATCH.
++ * Outside the ACL dataplane nodes ext_cur_pkt is NULL and the owner's
++ * match () fails closed.
++ */
++always_inline int
++acl_ext_rule_match (acl_main_t * am, acl_rule_t * r, fa_5tuple_t * pkt_5tuple)
++{
++  acl_fa_per_worker_data_t *pw =
++    vec_elt_at_index (am->per_worker_data, os_get_thread_index ());
++  return am->ext_hooks.match (r->ext_index, pkt_5tuple, pw->ext_cur_pkt);
++}
++
+ always_inline int
+ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tuple,
+ 		  int is_ip6, u8 * r_action, u32 * r_acl_match_p,
+@@ -318,6 +331,10 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
+ 	continue;
+       }
+ 
++      if (PREDICT_FALSE (r->ext_flags & ACL_EXT_F_MATCH) &&
++	  !acl_ext_rule_match (am, r, pkt_5tuple))
++	continue;
++
+       if (r->proto)
+ 	{
+ 	  if (pkt_5tuple->l4.proto != r->proto)
+@@ -589,6 +606,18 @@ multi_acl_match_get_applied_ace_index (acl_main_t * am, int is_ip6, fa_5tuple_t
+       tmp_pkt.mask_type_index_lsb = mask_type_index;
+       kv_key->pkt.as_u64 = tmp_pkt.as_u64;
+ 
++      if (PREDICT_FALSE (mte->ext_layout))
++	{
++	  /* borrowed key bytes: fill them from the packet's extension data,
++	   * or skip the mask type when there is none (fail-closed) */
++	  acl_fa_per_worker_data_t *pw =
++	    vec_elt_at_index (am->per_worker_data, os_get_thread_index ());
++	  if (PREDICT_FALSE (!pw->ext_cur_pkt) ||
++	      !am->ext_hooks.hash_fill (pw->ext_cur_pkt, mte->ext_layout,
++					is_ip6, &mte->mask, kv_key))
++	    continue;
++	}
++
+       int res =
+ 	clib_bihash_search_inline_2_48_8 (&am->acl_lookup_hash, &kv, &result);
+ 
+@@ -606,7 +635,9 @@ multi_acl_match_get_applied_ace_index (acl_main_t * am, int is_ip6, fa_5tuple_t
+ 		{
+ 		  continue;
+ 		}
+-	      if (single_rule_match_5tuple (&crs[i].rule, is_ip6, match))
++	      if (single_rule_match_5tuple (&crs[i].rule, is_ip6, match) &&
++		  (PREDICT_TRUE (!(crs[i].rule.ext_flags & ACL_EXT_F_MATCH)) ||
++		   acl_ext_rule_match (am, &crs[i].rule, match)))
+ 		{
+ 		  curr_match_index = crs[i].applied_entry_index;
+ 		}
+@@ -652,12 +683,14 @@ acl_plugin_match_5tuple_inline (void *p_acl_main, u32 lc_index,
+   fa_5tuple_t * pkt_5tuple_internal = (fa_5tuple_t *)pkt_5tuple;
+   pkt_5tuple_internal->pkt.lc_index = lc_index;
+   if (PREDICT_TRUE(am->use_hash_acl_matching)) {
+-    if (PREDICT_FALSE(pkt_5tuple_internal->pkt.is_nonfirst_fragment)) {
++    if (PREDICT_FALSE(pkt_5tuple_internal->pkt.is_nonfirst_fragment ||
++                      pkt_5tuple_internal->pkt.ext_force_linear)) {
+       /*
+        * tuplemerge does not take fragments into account,
+        * and in general making fragments first class citizens has
+        * proved more overhead than it's worth - so just fall back to linear
+-       * matching in that case.
++       * matching in that case. A rule extension may also ask for it when
++       * the hash key can't express the packet's qualifiers.
+        */
+       return linear_multi_acl_match_5tuple(p_acl_main, lc_index, pkt_5tuple_internal, is_ip6, r_action,
+                                  r_acl_pos_p, r_acl_match_p, r_rule_match_p, trace_bitmap);
+@@ -687,12 +720,14 @@ acl_plugin_match_5tuple_inline_and_count (void *p_acl_main, u32 lc_index,
+   fa_5tuple_t * pkt_5tuple_internal = (fa_5tuple_t *)pkt_5tuple;
+   pkt_5tuple_internal->pkt.lc_index = lc_index;
+   if (PREDICT_TRUE(am->use_hash_acl_matching)) {
+-    if (PREDICT_FALSE(pkt_5tuple_internal->pkt.is_nonfirst_fragment)) {
++    if (PREDICT_FALSE(pkt_5tuple_internal->pkt.is_nonfirst_fragment ||
++                      pkt_5tuple_internal->pkt.ext_force_linear)) {
+       /*
+        * tuplemerge does not take fragments into account,
+        * and in general making fragments first class citizens has
+        * proved more overhead than it's worth - so just fall back to linear
+-       * matching in that case.
++       * matching in that case. A rule extension may also ask for it when
++       * the hash key can't express the packet's qualifiers.
+        */
+       ret = linear_multi_acl_match_5tuple(p_acl_main, lc_index, pkt_5tuple_internal, is_ip6, r_action,
+                                  r_acl_pos_p, r_acl_match_p, r_rule_match_p, trace_bitmap);
+diff --git a/src/plugins/acl/types.h b/src/plugins/acl/types.h
+index 3999ee649..a57df2207 100644
+--- a/src/plugins/acl/types.h
++++ b/src/plugins/acl/types.h
+@@ -24,6 +24,10 @@ typedef struct
+   u16 dst_port_or_code_last;
+   u8 tcp_flags_value;
+   u8 tcp_flags_mask;
++  /* Rule extension (acl_ext.h): ~0 / 0 / 0 when none */
++  u8 ext_flags;
++  u16 ext_fields;
++  u32 ext_index;
+ } acl_rule_t;
+ 
+ 
