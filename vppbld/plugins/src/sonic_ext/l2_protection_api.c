@@ -42,8 +42,7 @@ vl_api_sonic_ext_l2_protection_set_t_handler (
 {
   vl_api_sonic_ext_l2_protection_set_reply_t *rmp;
   sonic_ext_l2_prot_member_t *members = 0, *m;
-  mac_address_t src_mac;
-  u32 i, n_members = mp->n_members;
+  u32 i, n_members = ntohs (mp->n_members);
   int rv;
 
   if (vl_msg_api_get_msg_length (mp) <
@@ -53,16 +52,17 @@ vl_api_sonic_ext_l2_protection_set_t_handler (
       goto exit;
     }
 
-  mac_address_decode (mp->src_mac, &src_mac);
   for (i = 0; i < n_members; i++)
     {
       vec_add2 (members, m, 1);
       m->tunnel_sw_if_index = ntohl (mp->members[i].tunnel_sw_if_index);
       mac_address_decode (mp->members[i].dst_mac, &m->dst_mac);
+      m->table_id = ntohl (mp->members[i].table_id);
+      mac_address_decode (mp->members[i].src_mac, &m->src_mac);
     }
 
   rv = sonic_ext_l2_protection_set (ntohl (mp->sw_if_index), mp->active,
-				    &src_mac, members, n_members);
+				    members, n_members);
   vec_free (members);
 
 exit:
@@ -93,13 +93,14 @@ send_sonic_ext_l2_protection_details (sonic_ext_l2_prot_t *p,
   rmp->context = context;
   rmp->sw_if_index = htonl (p->sw_if_index);
   rmp->active = p->active;
-  mac_address_encode (&p->src_mac, rmp->src_mac);
-  rmp->n_members = n_members;
+  rmp->n_members = htons (n_members);
   for (i = 0; i < n_members; i++)
     {
       rmp->members[i].tunnel_sw_if_index =
 	htonl (p->members[i].tunnel_sw_if_index);
       mac_address_encode (&p->members[i].dst_mac, rmp->members[i].dst_mac);
+      rmp->members[i].table_id = htonl (p->members[i].table_id);
+      mac_address_encode (&p->members[i].src_mac, rmp->members[i].src_mac);
     }
 
   vl_api_send_msg (reg, (u8 *) rmp);

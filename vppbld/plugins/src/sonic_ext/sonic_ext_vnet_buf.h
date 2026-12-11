@@ -106,16 +106,19 @@ typedef enum
 {
   SONIC_EXT_VNET_BUF_PBH_LAG_HASH = 1 << 0, /* pbh_lag_hash is written */
   SONIC_EXT_VNET_BUF_COPP_NEIGHBOR_MISS = 1 << 1,
+  /* protection_peer is written (l2_protection.c) */
+  SONIC_EXT_VNET_BUF_PROTECTION_PEER = 1 << 2,
 } sonic_ext_vnet_buf_flag_t;
 
 typedef struct
 {
-  u32 pbh_lag_hash; /* SONIC_EXT_VNET_BUF_PBH_LAG_HASH */
-  u16 flags;	    /* sonic_ext_vnet_buf_flag_t masks */
+  u32 pbh_lag_hash;    /* SONIC_EXT_VNET_BUF_PBH_LAG_HASH */
+  u16 flags;	       /* sonic_ext_vnet_buf_flag_t masks */
+  u16 protection_peer; /* SONIC_EXT_VNET_BUF_PROTECTION_PEER */
   /* Add payload fields here, each with a bit above that marks it written.
    * The table costs one struct per buffer position, so widening it is
    * linear in the buffer count. */
-} sonic_ext_vnet_buf_t; /* 8 bytes with padding; 2 bytes spare */
+} sonic_ext_vnet_buf_t; /* 8 bytes, no spare */
 
 STATIC_ASSERT_SIZEOF (sonic_ext_vnet_buf_t, 8);
 

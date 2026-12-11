@@ -25,26 +25,34 @@ option version = "1.0.0";
 import "vnet/interface_types.api";
 import "vnet/ethernet/ethernet_types.api";
 
-/** \brief One protection member: a VXLAN tunnel to a peer, and that peer's
-    router MAC, the inner destination MAC of the frames sent through it.
+/** \brief One protection member: a VXLAN tunnel to a peer for one VRF, and
+    the inner MACs of the frames of that VRF sent through it.
     @param tunnel_sw_if_index - the VXLAN tunnel interface: unicast, and
-           decapsulating to l2-input
+           decapsulating to l2-input. A decap-any tunnel also receives what
+           other VTEPs send; only what its peer sends counts as from the peer
     @param dst_mac - the peer's router MAC
+    @param table_id - the VRF (IP table id) whose frames it carries: that of
+           the BVI of the frame's bridge domain, 0 without a BVI
+    @param src_mac - the local router MAC of the VRF, the same for all the
+           members of a VRF
 */
 typedef sonic_ext_l2_protection_member
 {
   vl_api_interface_index_t tunnel_sw_if_index;
   vl_api_mac_address_t dst_mac;
+  u32 table_id;
+  vl_api_mac_address_t src_mac;
 };
 
 /** \brief Add or replace the protection entry of an L2 output interface.
     sw_if_index is a sup interface, such as a bond; its VLAN sub-interfaces
     are covered too. While active, every IP frame the bridge would send out of
-    it is sent instead over one member, chosen per flow, with any VLAN tag
-    removed, the inner SMAC set to src_mac and the inner DMAC to the member's
-    dst_mac; with no member it is dropped. Non-IP frames are dropped while
-    active. While not active, frames are sent as usual. An active entry drops
-    the frames that a member's peer sent over that member tunnel, rather than
+    it is sent instead over one member of the frame's VRF, chosen per flow,
+    with any VLAN tag removed and the inner SMAC and DMAC set to the member's
+    src_mac and dst_mac; with no member in the VRF it is dropped. A frame's
+    VRF is that of the BVI of its bridge domain. Non-IP frames are dropped
+    while active. While not active, frames are sent as usual. An active entry
+    drops the frames that came in over one of its member tunnels, rather than
     send them back to a peer. Gated by the l2-protection feature toggle.
     Driven by the SAIVPP layer from the SAI bridge port's protection next-hop
     group and admin mode.
@@ -52,8 +60,7 @@ typedef sonic_ext_l2_protection_member
     @param context - sender context, to match reply w/ request
     @param sw_if_index - the protected interface
     @param active - send over the members (the SAI PROTECTION path)
-    @param src_mac - the local router MAC
-    @param n_members - number of members
+    @param n_members - number of members, at most 1024
     @param members - the members, replacing any previous ones
 */
 autoreply define sonic_ext_l2_protection_set
@@ -62,8 +69,7 @@ autoreply define sonic_ext_l2_protection_set
   u32 context;
   vl_api_interface_index_t sw_if_index;
   bool active;
-  vl_api_mac_address_t src_mac;
-  u8 n_members;
+  u16 n_members;
   vl_api_sonic_ext_l2_protection_member_t members[n_members];
 };
 
@@ -93,7 +99,6 @@ define sonic_ext_l2_protection_dump
     @param context - sender context, to match reply w/ request
     @param sw_if_index - the protected interface
     @param active - frames are sent over the members
-    @param src_mac - the local router MAC
     @param n_members - number of members
     @param members - the members
 */
@@ -102,7 +107,6 @@ define sonic_ext_l2_protection_details
   u32 context;
   vl_api_interface_index_t sw_if_index;
   bool active;
-  vl_api_mac_address_t src_mac;
-  u8 n_members;
+  u16 n_members;
   vl_api_sonic_ext_l2_protection_member_t members[n_members];
 };

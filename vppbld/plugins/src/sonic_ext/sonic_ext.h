@@ -133,11 +133,6 @@ sonic_ext_ip6_locate_transport (const ip6_header_t *ip6, u32 available,
 /* Buffer flag: sonic-ext-capture stamped orig_rx_sw_if_index for this
  * packet (see "Not self-cleaning" above). */
 #define SONIC_EXT_BUFFER_F_CAPTURED VNET_BUFFER_F_AVAIL3
-/* Buffer flag: the frame came in over a member tunnel of an L2 protection
- * entry, from that tunnel's peer (see l2_protection.c), and
- * protection_peer_sw_if_index holds the tunnel. Set at L2 input, it survives
- * routing, which replaces the RX interface. */
-#define SONIC_EXT_BUFFER_F_PROTECTION_PEER VNET_BUFFER_F_AVAIL4
 
 /*
  * orig_vlan_tag: outermost 802.1Q (or 802.1ad) tag observed on the
@@ -169,10 +164,6 @@ typedef struct
   u32 orig_rx_sw_if_index;
   u32 orig_vlan_tag;
   u32 mirror_sw_if_index; /* deferred egress mirror dst; ~0 = none */
-  /* Valid only with SONIC_EXT_BUFFER_F_PROTECTION_PEER. Here rather than in
-   * the side-band (sonic_ext_vnet_buf.h) because it must follow the frame
-   * into l2-flood clones, which the side-band slots do not. */
-  u32 protection_peer_sw_if_index;
 } sonic_ext_buffer_opaque_t;
 
 STATIC_ASSERT (sizeof (sonic_ext_buffer_opaque_t) <=
@@ -410,28 +401,43 @@ typedef struct
 /*
  * L2 output protection (l2_protection.c), the SAI bridge-port protection
  * model. While an entry is active, the frames a protected interface would
- * send are sent instead over one of its members, tunnels to the peers that
- * can still reach the same host, chosen per flow. Frames that a member's peer
- * sent over that member tunnel are dropped rather than sent back to a peer.
+ * send are sent instead over one of its members in the frame's VRF, tunnels
+ * to the peers that can still reach the same host, chosen per flow. Frames
+ * that a member's peer sent over that member tunnel are dropped rather than
+ * sent back to a peer.
  */
 #define SONIC_EXT_L2_PROT_N_ARCS 3 /* l2-output-ip4, -ip6 and -nonip */
-/* The API carries the member count in a u8 */
-#define SONIC_EXT_L2_PROT_MAX_MEMBERS 255
+/* Members of an entry, over all its VRFs: a peer per L3 VNI each */
+#define SONIC_EXT_L2_PROT_MAX_MEMBERS 1024
 
 typedef struct
 {
   u32 tunnel_sw_if_index;
   mac_address_t dst_mac; /* inner DMAC: the peer's router MAC */
-  /* Per arc node, the next node to the tunnel's output node. */
+  u32 table_id;		 /* the VRF whose frames it carries */
+  mac_address_t src_mac; /* inner SMAC: the local router MAC of the VRF */
+  /* Set by sonic_ext_l2_protection_set: the tunnel's peer id, which the
+   * peer-marking nodes write into the side-band, and per arc node, the next
+   * node to the tunnel's output node. */
+  u16 peer_id;
   u32 next_index[SONIC_EXT_L2_PROT_N_ARCS];
 } sonic_ext_l2_prot_member_t;
+
+/* The members of an entry that carry one VRF's frames */
+typedef struct
+{
+  u32 table_id;
+  mac_address_t src_mac;
+  u32 first; /* index of its first member; its members are contiguous */
+  u32 n_members;
+} sonic_ext_l2_prot_vrf_t;
 
 typedef struct
 {
   u32 sw_if_index; /* the protected interface, a sup interface (bond) */
   u8 active;	   /* send over the members (SAI PROTECTION path) */
-  mac_address_t src_mac;	       /* inner SMAC: the local router MAC */
-  sonic_ext_l2_prot_member_t *members; /* vec */
+  sonic_ext_l2_prot_member_t *members; /* vec, grouped by VRF */
+  sonic_ext_l2_prot_vrf_t *vrfs;       /* vec, one per group of members */
   /* The interface and its sub-interfaces, which have the arcs enabled. */
   u32 *tx_sw_if_indices;
 } sonic_ext_l2_prot_t;
@@ -468,9 +474,15 @@ typedef struct
   /* Per tunnel sw_if_index, the number of entries it is a member of; the
    * peer-marking L2 input nodes are enabled on it while that is not 0. */
   u32 *l2_prot_peer_refs;
-  /* Per member tunnel sw_if_index, its peer VTEP: the outer source of what
-   * the peer sends over it. Set while l2_prot_peer_refs is not 0. */
+  /* Per member tunnel sw_if_index, its peer id: what the peer-marking nodes
+   * write into the side-band. Set while l2_prot_peer_refs is not 0. */
+  u16 *l2_prot_peer_ids;
+  /* Per member tunnel sw_if_index, its peer's VTEP address, which the
+   * peer-marking nodes match with the outer source: a decap-any tunnel also
+   * receives what other VTEPs send. Set while l2_prot_peer_refs is not 0. */
   ip46_address_t *l2_prot_peer_addrs;
+  /* Pool of the peer ids in use; each element is its tunnel sw_if_index. */
+  u32 *l2_prot_peer_tunnels;
 
   /* Set once capture/host-xc have been enabled on all existing
    * interfaces, so that toggling on/off is idempotent. */
@@ -906,15 +918,15 @@ int sonic_ext_tunnel_encap_ttl_set (u32 sw_if_index, u8 ttl);
 
 /* Add or replace the L2 output protection entry of sw_if_index, a sup
  * interface such as a bond; its sub-interfaces are covered too. Only the
- * tunnel_sw_if_index and dst_mac of each member are read. While active, its
- * IP frames are sent over a member chosen by flow hash with the inner
- * SMAC/DMAC rewritten, and dropped if there is no member, if they are on the
- * non-IP arc, or if a member tunnel of this entry received them from its peer;
- * otherwise they are sent as usual.
+ * tunnel_sw_if_index, dst_mac, table_id and src_mac of each member are read;
+ * the members of a table must have one src_mac. While active, its IP frames
+ * are sent over a member of the frame's VRF chosen by flow hash with the
+ * inner SMAC/DMAC rewritten, and dropped if that VRF has no member, if they
+ * are on the non-IP arc, or if a member tunnel of this entry received them
+ * from its peer; otherwise they are sent as usual.
  * Returns 0 or a VNET_API_ERROR_*. Honours the l2_protection feature
  * toggle. */
 int sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
-				 const mac_address_t *src_mac,
 				 const sonic_ext_l2_prot_member_t *members,
 				 u32 n_members);
 
