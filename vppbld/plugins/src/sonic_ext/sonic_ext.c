@@ -970,6 +970,7 @@ sonic_ext_init (vlib_main_t *vm)
   };
   clib_memset (sem, 0, sizeof (*sem));
   sem->copp_neighbor_miss_entry_index = ~0;
+  sem->isolation_group_index_by_id = hash_create (0, sizeof (uword));
   lcp_itf_pair_register_vft (&sonic_ext_lcp_vft);
 
   /* Defaults only -- no arcs are touched here, so a "sonic-ext { }" stanza
@@ -997,6 +998,13 @@ sonic_ext_init (vlib_main_t *vm)
   /* And for the subnet decap RPCs (sets subnet_decap_msg_id_base). */
   {
     clib_error_t *error = sonic_ext_subnet_decap_api_hookup (vm);
+    if (error)
+      return error;
+  }
+
+  /* And for the L2 isolation group RPCs (sets isolation_msg_id_base). */
+  {
+    clib_error_t *error = sonic_ext_isolation_api_hookup (vm);
     if (error)
       return error;
   }
