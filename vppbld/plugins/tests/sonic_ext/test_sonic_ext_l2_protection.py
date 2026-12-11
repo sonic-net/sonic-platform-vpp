@@ -5,12 +5,13 @@ A protected interface, such as a bond, and its VLAN sub-interfaces have a
 group of members: tunnels to the peers that can still reach the hosts behind
 it, each with the peer's router MAC. While the entry is active, every IP frame
 the bridge would send out of the interface is sent over one member, chosen per
-flow, untagged, with the inner DMAC set to the peer's router MAC and the inner
-SMAC to the local router MAC. Inactive entries pass frames through. Frames
-that a member's peer VTEP sent over that member tunnel, bridged or routed, are
-not protected again by that entry: it drops them. Frames that a decap-any
-member received from another VTEP, or from a member of another entry only,
-are protected as usual. Members are VXLAN tunnels.
+flow among the members of the frame's VRF (that of its bridge domain's BVI),
+untagged, with the inner DMAC set to the peer's router MAC and the inner SMAC
+to the VRF's local router MAC. Inactive entries pass frames through. Frames
+that came in over a member tunnel of the entry, bridged or routed, are not
+protected again by that entry: it drops them. Frames that a decap-any member
+received from another VTEP, or from a member of another entry only, are
+protected as usual. Members are VXLAN tunnels.
 
 Topology:
 
@@ -33,6 +34,7 @@ from asfframework import VppTestRunner
 from vpp_acl import AclRule, VppAcl, VppAclInterface
 from vpp_l2 import L2_PORT_TYPE, VppBridgeDomain, VppBridgeDomainPort, VppL2FibEntry
 from vpp_bvi_interface import VppBviInterface
+from vpp_ip_route import VppIpTable
 from vpp_neighbor import VppNeighbor
 from vpp_vxlan_tunnel import VppVxlanTunnel
 from vpp_bond_interface import VppBondInterface
@@ -52,6 +54,7 @@ VLAN = 100
 HOST_MAC = "00:00:5e:00:53:01"
 HOST2_MAC = "00:00:5e:00:53:02"
 ROUTER_MAC = "02:00:00:00:00:01"
+ROUTER_MAC2 = "02:00:00:00:00:02"
 PEER_RMACS = ["02:00:00:00:00:a1", "02:00:00:00:00:a2"]
 
 BOND_MODE_XOR = 3
@@ -65,6 +68,8 @@ INVALID_SW_IF_INDEX = -2
 INVALID_SW_IF_INDEX_2 = -10
 FEATURE_DISABLED = -30
 INVALID_INTERFACE = -71
+INVALID_VALUE_3 = -150
+RSRC_IN_USE = -155
 
 
 def err(arc, what):
@@ -72,11 +77,20 @@ def err(arc, what):
 
 
 PROTECTED = "frames sent over a protection member"
-NO_MEMBER = "frames dropped: protection active with no member"
+NO_MEMBER = "frames dropped: protection active with no member in the VRF"
 NON_IP = "non-IP frames dropped on the protection path"
 FROM_PEER = "frames from a peer dropped on the protection path"
 MARKED = "frames received from a protection peer"
 OTHER_VTEP = "frames a member tunnel received from another VTEP"
+
+
+def member(tun, rmac, table_id=0, src_mac=ROUTER_MAC):
+    return {
+        "tunnel_sw_if_index": tun.sw_if_index,
+        "dst_mac": rmac,
+        "table_id": table_id,
+        "src_mac": src_mac,
+    }
 
 
 class SonicExtL2ProtectionBase(VppTestCase):
@@ -137,18 +151,16 @@ class SonicExtL2ProtectionBase(VppTestCase):
     def feature_enabled(self):
         return self.vapi.sonic_ext_feature_get(feature="l2-protection").enabled
 
-    def protect(self, itf, active=True, peers=None):
-        """Set itf's entry; peers is a list of indexes into self.peers."""
-        if peers is None:
-            peers = range(len(self.peers))
-        members = [
-            {"tunnel_sw_if_index": self.peers[i][0].sw_if_index, "dst_mac": self.peers[i][2]}
-            for i in peers
-        ]
+    def protect(self, itf, active=True, peers=None, members=None):
+        """Set itf's entry; peers is a list of indexes into self.peers, whose
+        tunnels are then the members, in table 0."""
+        if members is None:
+            if peers is None:
+                peers = range(len(self.peers))
+            members = [member(self.peers[i][0], self.peers[i][2]) for i in peers]
         return self.vapi.sonic_ext_l2_protection_set(
             sw_if_index=itf.sw_if_index,
             active=active,
-            src_mac=ROUTER_MAC,
             n_members=len(members),
             members=members,
         )
@@ -172,10 +184,10 @@ class SonicExtL2ProtectionBase(VppTestCase):
     def flows4(self, n=N_PKTS, dst_mac=HOST_MAC):
         return [self.pkt4(sport=1000 + i, dst_mac=dst_mac) for i in range(n)]
 
-    def expect_protected(self, pkts, inner_l3=IP):
-        """Send pkts on pg2; each must come out of one member, encapsulated.
-        Returns {sport: peer IP}."""
-        rx = self.send_and_expect(self.pg2, pkts, self.pg0)
+    def expect_protected(self, pkts, inner_l3=IP, itf=None, vni=VNI, src_mac=ROUTER_MAC):
+        """Send pkts on itf, pg2 by default; each must come out of one member,
+        encapsulated. Returns {sport: peer IP}."""
+        rx = self.send_and_expect(itf or self.pg2, pkts, self.pg0)
         rmac_of = {ip: rmac for _, ip, rmac in self.peers}
         sent = {p[UDP].sport: p for p in pkts}
         peer_of = {}
@@ -183,11 +195,11 @@ class SonicExtL2ProtectionBase(VppTestCase):
             self.assertEqual(p[Ether].src, self.pg0.local_mac)
             self.assertEqual(p[IP].src, self.pg0.local_ip4)
             self.assertIn(p[IP].dst, rmac_of)
-            self.assertEqual(p[VXLAN].vni, VNI)
+            self.assertEqual(p[VXLAN].vni, vni)
             inner = p[VXLAN].payload
             self.assertNotIn(Dot1Q, inner)
             self.assertEqual(inner[Ether].dst, rmac_of[p[IP].dst])
-            self.assertEqual(inner[Ether].src, ROUTER_MAC)
+            self.assertEqual(inner[Ether].src, src_mac)
             orig = sent[inner[inner_l3][UDP].sport]
             self.assertEqual(bytes(inner[inner_l3]), bytes(orig[inner_l3]))
             peer_of[inner[inner_l3][UDP].sport] = p[IP].dst
@@ -278,6 +290,89 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
         self.expect_dropped(self.flows4())
         self.assertEqual(self.counter("ip4", NO_MEMBER), before + N_PKTS)
 
+    def test_vrfs(self):
+        """frames go over the members of their VRF, that of the BVI of their
+        bridge domain, with its router MAC; a VRF without members drops"""
+        vrf = 10
+        for is_ip6 in (0, 1):
+            VppIpTable(self, vrf, is_ip6=is_ip6).add_vpp_config()
+        bvi = VppBviInterface(self)
+        self.addCleanup(bvi.remove_vpp_config)
+        bvi.set_table_ip4(vrf)
+        bvi.set_table_ip6(vrf)
+        try:
+            self.vrfs_with_bvi(vrf, bvi)
+        finally:
+            # Before tearDown removes the tables
+            bvi.set_table_ip4(0)
+            bvi.set_table_ip6(0)
+
+    def vrfs_with_bvi(self, vrf, bvi):
+        vni = VNI + 10
+        bd = VppBridgeDomain(self, BD_ID + 2, learn=0, arp_term=0).add_vpp_config()
+        VppBridgeDomainPort(self, bd, bvi, port_type=L2_PORT_TYPE.BVI).add_vpp_config()
+        VppBridgeDomainPort(self, bd, self.pg3).add_vpp_config()
+        subif = VppDot1QSubint(self, self.pg1, VLAN)
+        self.addCleanup(subif.remove_vpp_config)
+        subif.admin_up()
+        VppBridgeDomainPort(self, bd, subif).add_vpp_config()
+        subif.set_vtr(L2_VTR_OP.L2_POP_1)
+        VppL2FibEntry(self, bd, HOST_MAC, subif, static_mac=1).add_vpp_config()
+        members, l3vnis = [], []
+        for tun, ip, rmac in self.peers:
+            l3vni = VppVxlanTunnel(self, src=self.pg0.local_ip4, dst=ip, vni=vni)
+            l3vni.add_vpp_config()
+            l3vni.admin_up()
+            l3vnis.append(l3vni)
+            # Interleaved: the entry groups them
+            members += [
+                member(tun, rmac),
+                member(l3vni, rmac, table_id=vrf, src_mac=ROUTER_MAC2),
+            ]
+        self.protect(self.pg1, members=members)
+        (e,) = self.vapi.sonic_ext_l2_protection_dump()
+        self.assertEqual([m.table_id for m in e.members], [0, 0, vrf, vrf])
+
+        # BD 1 has no BVI: table 0
+        self.expect_protected(self.flows4())
+        pkts6 = [self.pkt6(sport=1000 + i) for i in range(N_PKTS)]
+        for pkts, l3 in ((self.flows4(), IP), (pkts6, IPv6)):
+            peer_of = self.expect_protected(
+                pkts, inner_l3=l3, itf=self.pg3, vni=vni, src_mac=ROUTER_MAC2
+            )
+            self.assertEqual(set(peer_of.values()), {ip for _, ip, _ in self.peers})
+
+        # Each family takes its own table of the BVI
+        bvi.set_table_ip6(0)
+        self.expect_protected(pkts6, inner_l3=IPv6, itf=self.pg3)
+        self.expect_protected(self.flows4(), itf=self.pg3, vni=vni, src_mac=ROUTER_MAC2)
+        bvi.set_table_ip6(vrf)
+
+        # VRF 10 loses its members
+        self.protect(self.pg1)
+        before = self.counter("ip4", NO_MEMBER)
+        self.send_and_assert_no_replies(self.pg3, self.flows4(), remark="no member")
+        self.assertEqual(self.counter("ip4", NO_MEMBER), before + N_PKTS)
+        self.expect_protected(self.flows4())
+
+        # And again as its tunnels are deleted: the other VRF keeps its group
+        self.protect(self.pg1, members=members)
+        l3vnis[0].remove_vpp_config()
+        (e,) = self.vapi.sonic_ext_l2_protection_dump()
+        self.assertEqual([m.table_id for m in e.members], [0, 0, vrf])
+        peer_of = self.expect_protected(
+            self.flows4(), itf=self.pg3, vni=vni, src_mac=ROUTER_MAC2
+        )
+        self.assertEqual(set(peer_of.values()), {self.peers[1][1]})
+        l3vnis[1].remove_vpp_config()
+        (e,) = self.vapi.sonic_ext_l2_protection_dump()
+        self.assertEqual([m.table_id for m in e.members], [0, 0])
+        before = self.counter("ip4", NO_MEMBER)
+        self.send_and_assert_no_replies(self.pg3, self.flows4(), remark="no member")
+        self.assertEqual(self.counter("ip4", NO_MEMBER), before + N_PKTS)
+        peer_of = self.expect_protected(self.flows4())
+        self.assertEqual(set(peer_of.values()), {ip for _, ip, _ in self.peers})
+
     def test_non_ip_drops(self):
         """an active entry drops non-IP frames"""
         self.protect(self.pg1)
@@ -366,10 +461,12 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
         (e,) = self.vapi.sonic_ext_l2_protection_dump()
         self.assertEqual(e.sw_if_index, self.pg1.sw_if_index)
         self.assertTrue(e.active)
-        self.assertEqual(str(e.src_mac), ROUTER_MAC)
         self.assertEqual(
-            [(m.tunnel_sw_if_index, str(m.dst_mac)) for m in e.members],
-            [(t.sw_if_index, rmac) for t, _, rmac in self.peers],
+            [
+                (m.tunnel_sw_if_index, str(m.dst_mac), m.table_id, str(m.src_mac))
+                for m in e.members
+            ],
+            [(t.sw_if_index, rmac, 0, ROUTER_MAC) for t, _, rmac in self.peers],
         )
 
         # A set replaces the members
@@ -387,6 +484,7 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
         )
         out = self.vapi.cli("show sonic-ext l2-protection")
         self.assertIn("%s: active" % self.pg1.name, out)
+        self.assertIn("table 0, src-mac %s: 1" % ROUTER_MAC, out)
         self.assertIn(rmac, out)
         self.expect_protected(self.flows4())
 
@@ -464,7 +562,7 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
             self.assertEqual(len(peers), 1, frag_id)
 
     def test_cli_member_limit(self):
-        """the CLI sets at most 255 members, the most the API can carry"""
+        """an entry has at most 1024 members"""
         tun, _, rmac = self.peers[0]
         cmd = "sonic-ext l2-protection %s active src-mac %s" % (
             self.pg1.name,
@@ -472,21 +570,29 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
         )
         member = " member %s %s" % (tun.name, rmac)
         with self.assertRaises(CliFailedCommandError):
-            self.vapi.cli(cmd + member * 256)
+            self.vapi.cli(cmd + member * 1025)
         self.assertEqual(len(self.vapi.sonic_ext_l2_protection_dump()), 0)
-        self.vapi.cli(cmd + member * 255)
+        self.vapi.cli(cmd + member * 1024)
         (e,) = self.vapi.sonic_ext_l2_protection_dump()
-        self.assertEqual(e.n_members, 255)
+        self.assertEqual(e.n_members, 1024)
 
     def test_cli_needs_src_mac(self):
-        """the CLI does not set an entry without a source MAC"""
+        """the CLI needs a source MAC for the members of each table"""
         tun, _, rmac = self.peers[0]
-        with self.assertRaises(CliFailedCommandError):
-            self.vapi.cli(
-                "sonic-ext l2-protection %s active member %s %s"
-                % (self.pg1.name, tun.name, rmac)
-            )
-        self.assertEqual(len(self.vapi.sonic_ext_l2_protection_dump()), 0)
+        for cmd in (
+            "%s active member %s %s",
+            "%s active src-mac " + ROUTER_MAC + " table 10 member %s %s",
+        ):
+            with self.assertRaises(CliFailedCommandError):
+                self.vapi.cli(
+                    "sonic-ext l2-protection " + cmd % (self.pg1.name, tun.name, rmac)
+                )
+            self.assertEqual(len(self.vapi.sonic_ext_l2_protection_dump()), 0)
+
+        # but not without members
+        self.vapi.cli("sonic-ext l2-protection %s active" % self.pg1.name)
+        (e,) = self.vapi.sonic_ext_l2_protection_dump()
+        self.assertEqual(e.n_members, 0)
 
     def test_feature_order(self):
         """marking runs before the L2 input ACLs, protection after the output
@@ -596,6 +702,8 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
             decap_next_index=0,
         )
         no_l2.add_vpp_config()
+        tun0, _, rmac0 = self.peers[0]
+        tun1, _, rmac1 = self.peers[1]
         try:
             cases = [
                 (INVALID_SW_IF_INDEX, dict(sw_if_index=0xFFFF)),
@@ -640,12 +748,22 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
                         ]
                     ),
                 ),
+                # The members of a VRF send with one router MAC
+                (
+                    INVALID_VALUE_3,
+                    dict(
+                        members=[
+                            member(tun0, rmac0, table_id=10),
+                            member(tun1, rmac1),
+                            member(tun1, rmac1, table_id=10, src_mac=ROUTER_MAC2),
+                        ]
+                    ),
+                ),
             ]
             for retval, args in cases:
                 req = dict(
                     sw_if_index=self.pg1.sw_if_index,
                     active=True,
-                    src_mac=ROUTER_MAC,
                     members=[],
                 )
                 req.update(args)
@@ -704,13 +822,12 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
         try:
             # The fixed part, then no members
             msg = struct.pack(
-                ">HIIIB6sB",
+                ">HIIIBH",
                 msg_id("sonic_ext_l2_protection_set"),
                 0,
                 1234,
                 self.pg1.sw_if_index,
                 1,
-                bytes.fromhex(ROUTER_MAC.replace(":", "")),
                 3,
             )
             self.assertEqual(vac.vac_write(msg, len(msg)), 0)
@@ -862,18 +979,26 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
         self.assertEqual(self.marked(), marked)
 
     def test_flooded_from_peer(self):
-        """flooded frames from a member tunnel are not protected"""
+        """a flooded frame from a member tunnel reaches the other ports; the
+        copy for the protected one is dropped, or protected if it lost the
+        mark, which a copy that is a new buffer does"""
         self.bridge_tunnel(0)
         self.protect(self.pg1, active=True)
-        before = self.counter("ip4", FROM_PEER)
+        from_peer = self.counter("ip4", FROM_PEER)
+        protected = self.counter("ip4", PROTECTED)
         # To an unknown MAC: l2-flood clones each frame to pg1 and pg2
-        rx = self.send_and_expect(
-            self.pg0, self.peer_flows(0, dst_mac=HOST2_MAC), self.pg2
-        )
-        self.assertEqual(len(rx), N_PKTS)
-        self.pg0.assert_nothing_captured(remark="flooded from a peer")
+        self.pg0.add_stream(self.peer_flows(0, dst_mac=HOST2_MAC))
+        self.pg_enable_capture(self.pg_interfaces)
+        self.pg_start()
+        self.pg2.get_capture(N_PKTS)
         self.pg1.assert_nothing_captured(remark="flooded from a peer")
-        self.assertEqual(self.counter("ip4", FROM_PEER), before + N_PKTS)
+        from_peer = self.counter("ip4", FROM_PEER) - from_peer
+        protected = self.counter("ip4", PROTECTED) - protected
+        self.assertEqual(from_peer + protected, N_PKTS)
+        if protected:
+            self.pg0.get_capture(protected)
+        else:
+            self.pg0.assert_nothing_captured(remark="flooded from a peer")
 
     def test_marked_for_another_entry(self):
         """frames from a member of another entry only are protected"""
@@ -893,55 +1018,6 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
         finally:
             self.vapi.sonic_ext_l2_protection_del(sw_if_index=self.bond.sw_if_index)
             self.bond.remove_vpp_config()
-
-    def test_decap_any_other_vtep(self):
-        """a decap-any member marks only what its peer sends"""
-        old, ip, rmac = self.peers[0]
-        old.remove_vpp_config()
-        self.decap_any(0, self.pg0.local_ip4, ip, rmac)
-        self.protect(self.pg1, active=True)
-
-        # Another VTEP, through the wildcard
-        other = str(ip_address(self.peers[1][1]) + 1)
-        pkts = [self.from_vtep(other, p[VXLAN].payload) for p in self.peer_flows(0)]
-        marked, others = self.marked(), self.marked(OTHER_VTEP)
-        before = self.counter("ip4", PROTECTED)
-        rx = self.send_and_expect(self.pg0, pkts, self.pg0)
-        for p in rx:
-            self.assertIn(p[IP].dst, [ip for _, ip, _ in self.peers])
-        self.assertEqual(self.counter("ip4", PROTECTED), before + N_PKTS)
-        self.assertEqual(self.marked(), marked)
-        self.assertEqual(self.marked(OTHER_VTEP), others + N_PKTS)
-
-        # The peer itself
-        self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
-        self.assertEqual(self.marked(), marked + N_PKTS)
-
-    def test_decap_any_other_vtep_ip6(self):
-        """a decap-any member over IPv6 marks only what its peer sends"""
-        self.pg0.config_ip6()
-        self.addCleanup(self.pg0.unconfig_ip6)
-        self.vapi.sw_interface_ip6nd_ra_config(sw_if_index=self.pg0.sw_if_index, suppress=1)
-        peer, other = self.pg0.remote_hosts
-        VppNeighbor(
-            self, self.pg0.sw_if_index, peer.mac, peer.ip6, is_static=True
-        ).add_vpp_config()
-        self.decap_any(2, self.pg0.local_ip6, peer.ip6, PEER_RMACS[0])
-        self.protect(self.pg1, active=True, peers=[2])
-
-        self.send_and_assert_no_replies(self.pg0, self.peer_flows(2), remark="from a peer")
-
-        pkts = [
-            self.from_vtep(other.ip6, p[VXLAN].payload, IPv6)
-            for p in self.peer_flows(2)
-        ]
-        marked = self.marked()
-        rx = self.send_and_expect(self.pg0, pkts, self.pg0)
-        for p in rx:
-            self.assertEqual(p[IPv6].src, self.pg0.local_ip6)
-            self.assertEqual(p[IPv6].dst, peer.ip6)
-            self.assertEqual(p[VXLAN].payload[Ether].dst, PEER_RMACS[0])
-        self.assertEqual(self.marked(), marked)
 
     def test_tunnel_bridge_rejoin(self):
         """a set after the tunnel rejoined its bridge domain marks it again"""
@@ -977,6 +1053,69 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
 
         self.protect(self.pg1, active=True)
         self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
+
+    def test_decap_any_other_vtep(self):
+        """a decap-any member marks only what its peer sends"""
+        old, ip, rmac = self.peers[0]
+        old.remove_vpp_config()
+        self.decap_any(0, self.pg0.local_ip4, ip, rmac)
+        self.protect(self.pg1, active=True)
+
+        # Another VTEP, through the wildcard
+        other = str(ip_address(self.peers[1][1]) + 1)
+        pkts = [self.from_vtep(other, p[VXLAN].payload) for p in self.peer_flows(0)]
+        marked, others = self.marked(), self.marked(OTHER_VTEP)
+        before = self.counter("ip4", PROTECTED)
+        rx = self.send_and_expect(self.pg0, pkts, self.pg0)
+        for p in rx:
+            self.assertIn(p[IP].dst, [ip for _, ip, _ in self.peers])
+        self.assertEqual(self.counter("ip4", PROTECTED), before + N_PKTS)
+        self.assertEqual(self.marked(), marked)
+        self.assertEqual(self.marked(OTHER_VTEP), others + N_PKTS)
+
+        # The peer itself
+        self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
+        self.assertEqual(self.marked(), marked + N_PKTS)
+
+        # Both decap-any, as route next hops into an L3 VNI can make them:
+        # each still takes what its own peer sends, ahead of the wildcard
+        old, ip, rmac = self.peers[1]
+        old.remove_vpp_config()
+        self.decap_any(1, self.pg0.local_ip4, ip, rmac)
+        self.protect(self.pg1, active=True)
+        for i in (0, 1):
+            marked = self.marked()
+            self.send_and_assert_no_replies(self.pg0, self.peer_flows(i), remark="from a peer")
+            self.assertEqual(self.marked(), marked + N_PKTS)
+        others = self.marked(OTHER_VTEP)
+        self.send_and_expect(self.pg0, pkts, self.pg0)
+        self.assertEqual(self.marked(OTHER_VTEP), others + N_PKTS)
+
+    def test_decap_any_other_vtep_ip6(self):
+        """a decap-any member over IPv6 marks only what its peer sends"""
+        self.pg0.config_ip6()
+        self.addCleanup(self.pg0.unconfig_ip6)
+        self.vapi.sw_interface_ip6nd_ra_config(sw_if_index=self.pg0.sw_if_index, suppress=1)
+        peer, other = self.pg0.remote_hosts
+        VppNeighbor(
+            self, self.pg0.sw_if_index, peer.mac, peer.ip6, is_static=True
+        ).add_vpp_config()
+        self.decap_any(2, self.pg0.local_ip6, peer.ip6, PEER_RMACS[0])
+        self.protect(self.pg1, active=True, peers=[2])
+
+        self.send_and_assert_no_replies(self.pg0, self.peer_flows(2), remark="from a peer")
+
+        pkts = [
+            self.from_vtep(other.ip6, p[VXLAN].payload, IPv6)
+            for p in self.peer_flows(2)
+        ]
+        marked = self.marked()
+        rx = self.send_and_expect(self.pg0, pkts, self.pg0)
+        for p in rx:
+            self.assertEqual(p[IPv6].src, self.pg0.local_ip6)
+            self.assertEqual(p[IPv6].dst, peer.ip6)
+            self.assertEqual(p[VXLAN].payload[Ether].dst, PEER_RMACS[0])
+        self.assertEqual(self.marked(), marked)
 
     def test_tunnel_deleted_from_two_entries(self):
         """a tunnel deleted while two entries have it leaves both, and its
@@ -1113,6 +1252,39 @@ class TestSonicExtL2ProtectionBond(SonicExtL2ProtectionBase):
         self.bond.remove_vpp_config()
         self.bond = None
         self.assertEqual(len(self.vapi.sonic_ext_l2_protection_dump()), 0)
+
+
+class TestSonicExtL2ProtectionBufmon(SonicExtL2ProtectionBase):
+    """sonic-ext l2-protection and bufmon, which share the buffer callbacks"""
+
+    extra_vpp_plugin_config = SonicExtL2ProtectionBase.extra_vpp_plugin_config + [
+        "plugin",
+        "bufmon_plugin.so",
+        "{",
+        "enable",
+        "}",
+    ]
+
+    def test_bufmon(self):
+        """an entry needs the side-band, which bufmon holds while it traces"""
+        self.vapi.cli("set buffer traces on")
+        try:
+            with self.vapi.assert_negative_api_retval():
+                rv = self.protect(self.pg1)
+            self.assertEqual(rv.retval, RSRC_IN_USE)
+            self.assertEqual(len(self.vapi.sonic_ext_l2_protection_dump()), 0)
+        finally:
+            self.vapi.cli("set buffer traces off")
+
+        self.protect(self.pg1)
+        with self.assertRaises(CliFailedCommandError):
+            self.vapi.cli("set buffer traces on")
+        self.expect_protected(self.flows4())
+
+        # The last entry gives it back
+        self.vapi.sonic_ext_l2_protection_del(sw_if_index=self.pg1.sw_if_index)
+        self.vapi.cli("set buffer traces on")
+        self.vapi.cli("set buffer traces off")
 
 
 class TestSonicExtL2ProtectionStartupOff(SonicExtL2ProtectionBase):

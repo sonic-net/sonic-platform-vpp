@@ -19,14 +19,17 @@
  *
  * A protected interface (a bond and its VLAN sub-interfaces) has a group of
  * members: tunnels to the peers that can still reach the same hosts, each
- * with the peer's router MAC. While its entry is active, every IP frame that
- * the bridge would send out of the interface is sent instead over one member,
- * chosen per flow: any VLAN tag is removed, the inner DMAC becomes the peer's
- * router MAC and the inner SMAC the local router MAC, and the frame goes to
- * the tunnel's output (encap) node. An active entry with no member drops, as
- * an empty next-hop group does; non-IP frames are dropped too, since the
- * tunnels carry routed traffic only. A frame is IP if VPP put it on an IP
- * arc, from the tags it parsed. Inactive entries pass frames through.
+ * with the peer's router MAC, and each carrying one VRF's frames, as an L3
+ * VNI does. While its entry is active, every IP frame that the bridge would
+ * send out of the interface is sent instead over one member of the frame's
+ * VRF, chosen per flow: any VLAN tag is removed, the inner DMAC becomes the
+ * peer's router MAC and the inner SMAC the VRF's local router MAC, and the
+ * frame goes to the tunnel's output (encap) node. A frame's VRF is that of
+ * its bridge domain's BVI, for the frame's IP version, or table 0 for a
+ * bridge domain with no BVI. An active entry with no member in that VRF
+ * drops, as an empty next-hop group does; non-IP frames are dropped too,
+ * since the tunnels carry routed traffic only. A frame is IP if VPP put it on
+ * an IP arc, from the tags it parsed. Inactive entries pass frames through.
  *
  * The nodes sit on the l2-output-ip4/ip6/nonip arcs, which run before the
  * output interface's link state is looked at, so they still see the frames
@@ -41,24 +44,33 @@
  * that have both lost their link to a host would send its traffic back and
  * forth until the TTL runs out. Routing in between replaces the RX interface,
  * so the peer-marking nodes, first on the l2-input-ip4/ip6 arcs of every
- * member tunnel, set SONIC_EXT_BUFFER_F_PROTECTION_PEER on what the tunnel
- * receives from its peer VTEP, and record the tunnel. A tunnel that
- * decapsulates for any source (VXLAN decap-any) also receives what other
- * VTEPs send: the outer source tells them apart. Frames from other VTEPs,
- * from tunnels that are not members of the entry, and from ports are
- * protected as usual. Members are VXLAN tunnels.
+ * member tunnel, record the tunnel's peer id in the buffer's side-band
+ * (sonic_ext_vnet_buf.h) for what the tunnel receives from its peer VTEP.
+ * A tunnel that decapsulates for any source (VXLAN decap-any) also receives
+ * what other VTEPs send: the outer source tells them apart. Frames from
+ * other VTEPs, from tunnels that are not members of the entry, and from
+ * ports are protected as usual. Members are unicast VXLAN tunnels.
+ *
+ * Side-band slots do not follow a frame into the copies l2-flood makes of it,
+ * so a flooded copy of a frame from a peer can be protected once more. The
+ * peer it reaches receives it over a member tunnel and marks it again, and,
+ * as its inner DMAC is that peer's router MAC, routes it, so each such hop
+ * also costs it a TTL.
  */
 
 #include <vlib/vlib.h>
 #include <vnet/vnet.h>
 #include <vnet/feature/feature.h>
+#include <vnet/fib/fib_table.h>
+#include <vnet/ip/ip4.h>
+#include <vnet/ip/ip6.h>
 #include <vnet/l2/l2_input.h>
 #include <vnet/l2/l2_output.h>
 #include <vnet/l2/l2_in_out_feat_arc.h>
 #include <vnet/plugin/plugin.h>
-#include <vnet/udp/udp_packet.h>
 #include <vxlan/vxlan.h>
 #include <sonic_ext/sonic_ext.h>
+#include <sonic_ext/sonic_ext_vnet_buf.h>
 
 typedef enum
 {
@@ -90,6 +102,7 @@ typedef struct
   u32 tx_sw_if_index;
   u32 member_sw_if_index;
   u32 flow_hash;
+  u32 table_id;
   u8 action;
 } l2_prot_trace_t;
 
@@ -104,11 +117,12 @@ format_l2_prot_trace (u8 *s, va_list *args)
   switch (t->action)
     {
     case L2_PROT_ACTION_REDIRECT:
-      s = format (s, " protected via %d hash 0x%08x", t->member_sw_if_index,
-		  t->flow_hash);
+      s = format (s, " protected via %d table %u hash 0x%08x",
+		  t->member_sw_if_index, t->table_id, t->flow_hash);
       break;
     case L2_PROT_ACTION_DROP_EMPTY:
-      s = format (s, " protected, no member (drop)");
+      s = format (s, " protected, no member in table %u (drop)",
+		  t->table_id);
       break;
     case L2_PROT_ACTION_DROP_NON_IP:
       s = format (s, " protected, not IP (drop)");
@@ -125,7 +139,7 @@ format_l2_prot_trace (u8 *s, va_list *args)
 
 #define foreach_l2_prot_error                                                 \
   _ (PROTECTED, "frames sent over a protection member")                      \
-  _ (NO_MEMBER, "frames dropped: protection active with no member")          \
+  _ (NO_MEMBER, "frames dropped: protection active with no member in the VRF") \
   _ (NON_IP, "non-IP frames dropped on the protection path")                 \
   _ (FROM_PEER, "frames from a peer dropped on the protection path")
 
@@ -221,15 +235,59 @@ l2_prot_flow_hash (const u8 *l3, u32 n, u16 type)
   return c;
 }
 
+/*
+ * The VRF of a frame on an IP arc: its bridge domain's BVI's table for the
+ * frame's IP version, or table 0 for a bridge domain with no BVI. l2-input
+ * set the bridge domain, which the L2 output path keeps.
+ */
+static_always_inline u32
+l2_prot_table_id (vlib_buffer_t *b, l2_prot_arc_t arc)
+{
+  l2input_main_t *l2im = &l2input_main;
+  u32 bd = vnet_buffer (b)->l2.bd_index, bvi, *fib_index_by_sw_if_index;
+  fib_table_t *fibs;
+
+  if (bd >= vec_len (l2im->bd_configs))
+    return 0;
+  bvi = vec_elt (l2im->bd_configs, bd).bvi_sw_if_index;
+  if (bvi == ~0)
+    return 0;
+  if (arc == L2_PROT_ARC_IP4)
+    {
+      fib_index_by_sw_if_index = ip4_main.fib_index_by_sw_if_index;
+      fibs = ip4_main.fibs;
+    }
+  else
+    {
+      fib_index_by_sw_if_index = ip6_main.fib_index_by_sw_if_index;
+      fibs = ip6_main.fibs;
+    }
+  if (bvi >= vec_len (fib_index_by_sw_if_index))
+    return 0;
+  return pool_elt_at_index (fibs, fib_index_by_sw_if_index[bvi])->ft_table_id;
+}
+
+/* The members of an entry that carry a VRF's frames, or 0 */
+static_always_inline sonic_ext_l2_prot_vrf_t *
+l2_prot_vrf (sonic_ext_l2_prot_t *p, u32 table_id)
+{
+  sonic_ext_l2_prot_vrf_t *v;
+
+  vec_foreach (v, p->vrfs)
+    if (v->table_id == table_id)
+      return v;
+  return 0;
+}
+
 /* Send one frame of an active entry over a member; returns the action */
 static_always_inline l2_prot_action_t
 l2_prot_redirect (vlib_node_runtime_t *node, vlib_buffer_t *b,
 		  sonic_ext_l2_prot_t *p, l2_prot_arc_t arc, u16 *next,
-		  u32 *member_sw_if_index, u32 *flow_hash)
+		  u32 *member_sw_if_index, u32 *flow_hash, u32 *table_id)
 {
   ethernet_header_t *eh = vlib_buffer_get_current (b);
-  u32 n_members = vec_len (p->members);
   sonic_ext_l2_prot_member_t *m;
+  sonic_ext_l2_prot_vrf_t *v;
   u32 l2_len = vnet_buffer (b)->l2.l2_len, tag_bytes, l3_bytes;
   u16 type = arc == L2_PROT_ARC_IP4 ? ETHERNET_TYPE_IP4 : ETHERNET_TYPE_IP6;
   u8 *l3 = (u8 *) eh + l2_len;
@@ -250,7 +308,9 @@ l2_prot_redirect (vlib_node_runtime_t *node, vlib_buffer_t *b,
       return L2_PROT_ACTION_DROP_NON_IP;
     }
 
-  if (PREDICT_FALSE (n_members == 0))
+  *table_id = l2_prot_table_id (b, arc);
+  v = l2_prot_vrf (p, *table_id);
+  if (PREDICT_FALSE (!v || v->n_members == 0))
     {
       *next = L2_PROT_NEXT_DROP;
       b->error = node->errors[L2_PROT_ERROR_NO_MEMBER];
@@ -258,7 +318,7 @@ l2_prot_redirect (vlib_node_runtime_t *node, vlib_buffer_t *b,
     }
 
   *flow_hash = l2_prot_flow_hash (l3, b->current_length - l2_len, type);
-  m = vec_elt_at_index (p->members, *flow_hash % n_members);
+  m = vec_elt_at_index (p->members, v->first + *flow_hash % v->n_members);
 
   /* The new Ethernet header ends where the IP header starts, so writing all
    * of it after dropping the tags leaves the IP header alone. */
@@ -266,7 +326,7 @@ l2_prot_redirect (vlib_node_runtime_t *node, vlib_buffer_t *b,
   vlib_buffer_advance (b, tag_bytes);
   eh = vlib_buffer_get_current (b);
   mac_address_to_bytes (&m->dst_mac, eh->dst_address);
-  mac_address_to_bytes (&p->src_mac, eh->src_address);
+  mac_address_to_bytes (&v->src_mac, eh->src_address);
   eh->type = clib_host_to_net_u16 (type);
   vnet_buffer (b)->l2_hdr_offset = b->current_data;
   vnet_buffer (b)->l2.l2_len = sizeof (*eh);
@@ -278,14 +338,18 @@ l2_prot_redirect (vlib_node_runtime_t *node, vlib_buffer_t *b,
   return L2_PROT_ACTION_REDIRECT;
 }
 
-/* Whether a tunnel is a member of an entry */
+/* Whether a member tunnel of an entry received the frame from its peer */
 static_always_inline int
-l2_prot_has_member (sonic_ext_l2_prot_t *p, u32 tun)
+l2_prot_from_member (vlib_main_t *vm, sonic_ext_l2_prot_t *p, vlib_buffer_t *b)
 {
+  sonic_ext_vnet_buf_t *sb =
+    sonic_ext_vnet_buf_slot_if_set (vm, b, SONIC_EXT_VNET_BUF_PROTECTION_PEER);
   sonic_ext_l2_prot_member_t *m;
 
+  if (!sb)
+    return 0;
   vec_foreach (m, p->members)
-    if (m->tunnel_sw_if_index == tun)
+    if (m->peer_id == sb->protection_peer)
       return 1;
   return 0;
 }
@@ -310,15 +374,12 @@ l2_prot_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       u32 tx = vnet_buffer (b[0])->sw_if_index[VLIB_TX];
       sonic_ext_l2_prot_t *p = l2_prot_of_tx (sem, tx);
-      u32 member = ~0, flow_hash = 0;
+      u32 member = ~0, flow_hash = 0, table_id = ~0;
       l2_prot_action_t action = L2_PROT_ACTION_PASS;
 
       if (p && p->active)
 	{
-	  if (PREDICT_FALSE (
-		(b[0]->flags & SONIC_EXT_BUFFER_F_PROTECTION_PEER) &&
-		l2_prot_has_member (
-		  p, sonic_ext_buffer (b[0])->protection_peer_sw_if_index)))
+	  if (PREDICT_FALSE (l2_prot_from_member (vm, p, b[0])))
 	    {
 	      next[0] = L2_PROT_NEXT_DROP;
 	      b[0]->error = node->errors[L2_PROT_ERROR_FROM_PEER];
@@ -326,7 +387,7 @@ l2_prot_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    }
 	  else
 	    action = l2_prot_redirect (node, b[0], p, arc, next, &member,
-				       &flow_hash);
+				       &flow_hash, &table_id);
 	  n_protected += action == L2_PROT_ACTION_REDIRECT;
 	}
       else
@@ -343,6 +404,7 @@ l2_prot_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  t->tx_sw_if_index = tx;
 	  t->member_sw_if_index = member;
 	  t->flow_hash = flow_hash;
+	  t->table_id = table_id;
 	  t->action = action;
 	}
 
@@ -423,6 +485,7 @@ VNET_FEATURE_INIT (sonic_ext_l2_protection_nonip_feat, static) = {
 typedef struct
 {
   u32 rx_sw_if_index;
+  u16 peer_id;
   u8 marked;
 } l2_prot_peer_trace_t;
 
@@ -433,9 +496,11 @@ format_l2_prot_peer_trace (u8 *s, va_list *args)
   CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
   l2_prot_peer_trace_t *t = va_arg (*args, l2_prot_peer_trace_t *);
 
-  return format (s, "SONIC-EXT-L2-PROTECTION-PEER: rx %d %s",
-		 t->rx_sw_if_index,
-		 t->marked ? "marked" : "from another VTEP");
+  if (!t->marked)
+    return format (s, "SONIC-EXT-L2-PROTECTION-PEER: rx %d from another VTEP",
+		   t->rx_sw_if_index);
+  return format (s, "SONIC-EXT-L2-PROTECTION-PEER: rx %d marked peer %u",
+		 t->rx_sw_if_index, t->peer_id);
 }
 
 #define foreach_l2_prot_peer_error                                            \
@@ -457,7 +522,8 @@ static char *l2_prot_peer_error_strings[] = {
 };
 
 /* VXLAN decap leaves the outer IP, UDP and VXLAN headers in front of the
- * inner frame. It takes the outer IPv4 header to have no options. */
+ * inner frame. It takes the outer IPv4 header to have no options. No L2
+ * input feature ahead of the arc moves current_data. */
 #define L2_PROT_VXLAN4_OUTER                                                  \
   (sizeof (ip4_header_t) + sizeof (udp_header_t) + sizeof (vxlan_header_t))
 #define L2_PROT_VXLAN6_OUTER                                                  \
@@ -528,13 +594,18 @@ l2_prot_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   while (n_left_from > 0)
     {
       u32 rx = vnet_buffer (b[0])->sw_if_index[VLIB_RX];
-      u32 fnext = 0;
+      u16 peer_id = vec_elt (sem->l2_prot_peer_ids, rx);
       int marked = l2_prot_from_peer (sem, b[0], rx);
+      sonic_ext_vnet_buf_t *sb;
+      u32 fnext = 0;
 
       if (marked)
 	{
-	  b[0]->flags |= SONIC_EXT_BUFFER_F_PROTECTION_PEER;
-	  sonic_ext_buffer (b[0])->protection_peer_sw_if_index = rx;
+	  /* The bit first: the first set of an incarnation resets the slot */
+	  sb = sonic_ext_vnet_buf_flags_set (
+	    vm, b[0], SONIC_EXT_VNET_BUF_PROTECTION_PEER,
+	    SONIC_EXT_VNET_BUF_PROTECTION_PEER);
+	  sb->protection_peer = peer_id;
 	  n_marked++;
 	}
       vnet_feature_next (&fnext, b[0]);
@@ -546,6 +617,7 @@ l2_prot_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  l2_prot_peer_trace_t *t =
 	    vlib_add_trace (vm, node, b[0], sizeof (*t));
 	  t->rx_sw_if_index = rx;
+	  t->peer_id = peer_id;
 	  t->marked = marked;
 	}
 
@@ -676,29 +748,55 @@ l2_prot_vxlan_tunnel (u32 sw_if_index)
   return ti == ~0 ? 0 : pool_elt_at_index (vxm->tunnels, ti);
 }
 
-/* One more entry has this member tunnel: mark what it receives */
+/* One more entry has this member tunnel: mark what it receives with a peer
+ * id of its own */
 static int
 l2_prot_peer_hold (u32 tun)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
+  u32 *pt, id;
   int rv;
 
   vec_validate (sem->l2_prot_peer_refs, tun);
   if (sem->l2_prot_peer_refs[tun] == 0)
     {
-      vxlan_tunnel_t *t = l2_prot_vxlan_tunnel (tun);
-
-      if (!t)
-	return VNET_API_ERROR_INVALID_SW_IF_INDEX_2;
+      pool_get (sem->l2_prot_peer_tunnels, pt);
+      id = pt - sem->l2_prot_peer_tunnels;
+      /* The side-band has 16 bits for it */
+      if (id > 0xffff)
+	{
+	  pool_put (sem->l2_prot_peer_tunnels, pt);
+	  return VNET_API_ERROR_TABLE_TOO_BIG;
+	}
+      *pt = tun;
+      vec_validate (sem->l2_prot_peer_ids, tun);
+      sem->l2_prot_peer_ids[tun] = id;
       vec_validate (sem->l2_prot_peer_addrs, tun);
-      sem->l2_prot_peer_addrs[tun] = t->dst;
+      sem->l2_prot_peer_addrs[tun] = l2_prot_vxlan_tunnel (tun)->dst;
       rv = l2_prot_feats_enable_disable (
 	l2_prot_peer_arcs, ARRAY_LEN (l2_prot_peer_arcs), tun, 1);
       if (rv)
-	return rv;
+	{
+	  ip46_address_reset (&sem->l2_prot_peer_addrs[tun]);
+	  pool_put (sem->l2_prot_peer_tunnels, pt);
+	  return rv;
+	}
     }
   sem->l2_prot_peer_refs[tun]++;
   return 0;
+}
+
+/* No entry has this member tunnel any more */
+static void
+l2_prot_peer_unmark (u32 tun)
+{
+  sonic_ext_main_t *sem = &sonic_ext_main;
+
+  l2_prot_feats_enable_disable (l2_prot_peer_arcs,
+				ARRAY_LEN (l2_prot_peer_arcs), tun, 0);
+  pool_put_index (sem->l2_prot_peer_tunnels, sem->l2_prot_peer_ids[tun]);
+  ip46_address_reset (&sem->l2_prot_peer_addrs[tun]);
+  sem->l2_prot_peer_refs[tun] = 0;
 }
 
 /* One fewer entry has this member tunnel. A deleted tunnel is already at 0. */
@@ -710,9 +808,10 @@ l2_prot_peer_release (u32 tun)
   if (tun >= vec_len (sem->l2_prot_peer_refs) ||
       sem->l2_prot_peer_refs[tun] == 0)
     return;
-  if (--sem->l2_prot_peer_refs[tun] == 0)
-    l2_prot_feats_enable_disable (l2_prot_peer_arcs,
-				  ARRAY_LEN (l2_prot_peer_arcs), tun, 0);
+  if (sem->l2_prot_peer_refs[tun] == 1)
+    l2_prot_peer_unmark (tun);
+  else
+    sem->l2_prot_peer_refs[tun]--;
 }
 
 static void
@@ -760,6 +859,31 @@ l2_prot_tx_detach (sonic_ext_l2_prot_t *p, u32 tx)
     }
 }
 
+/* Index the VRF groups of an entry's members, which are grouped by VRF */
+static void
+l2_prot_index_vrfs (sonic_ext_l2_prot_t *p)
+{
+  sonic_ext_l2_prot_member_t *m;
+  sonic_ext_l2_prot_vrf_t *v = 0;
+  u32 i;
+
+  vec_reset_length (p->vrfs);
+  vec_foreach_index (i, p->members)
+    {
+      m = vec_elt_at_index (p->members, i);
+      if (!v || v->table_id != m->table_id)
+	{
+	  vec_add2 (p->vrfs, v, 1);
+	  v->table_id = m->table_id;
+	  mac_address_copy (&v->src_mac, &m->src_mac);
+	  v->first = i;
+	  v->n_members = 0;
+	}
+      v->n_members++;
+    }
+}
+
+/* Every entry holds a side-band reference, taken when it is created */
 static void
 l2_prot_free (sonic_ext_l2_prot_t *p)
 {
@@ -770,12 +894,13 @@ l2_prot_free (sonic_ext_l2_prot_t *p)
   vec_free (p->tx_sw_if_indices);
   l2_prot_peer_release_members (p->members);
   vec_free (p->members);
+  vec_free (p->vrfs);
   pool_put (sem->l2_prots, p);
+  sonic_ext_vnet_buf_unref (vlib_get_main ());
 }
 
 int
 sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
-			     const mac_address_t *src_mac,
 			     const sonic_ext_l2_prot_member_t *members,
 			     u32 n_members)
 {
@@ -784,10 +909,11 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
   vnet_interface_main_t *im = &vnm->interface_main;
   sonic_ext_main_t *sem = &sonic_ext_main;
   sonic_ext_l2_prot_member_t *new_members = 0, *m;
+  const sonic_ext_l2_prot_member_t *in;
   sonic_ext_l2_prot_t *p;
   vnet_sw_interface_t *sw;
   vxlan_tunnel_t *t;
-  u32 i, tx;
+  u32 *firsts = 0, *order = 0, i, g, tx;
   int k, rv = 0, is_new = 0;
 
   if (!sem->l2_protection)
@@ -822,6 +948,27 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
 	return VNET_API_ERROR_INVALID_SW_IF_INDEX_2;
     }
 
+  /* Group the members by VRF, in order of first appearance. All the members
+   * of a VRF send with its router MAC. */
+  for (i = 0; i < n_members; i++)
+    {
+      in = members + i;
+      for (g = 0; g < vec_len (firsts); g++)
+	if (members[firsts[g]].table_id == in->table_id)
+	  break;
+      if (g == vec_len (firsts))
+	vec_add1 (firsts, i);
+      else if (!mac_address_equal (&members[firsts[g]].src_mac, &in->src_mac))
+	{
+	  rv = VNET_API_ERROR_INVALID_VALUE_3;
+	  goto out;
+	}
+    }
+  vec_foreach_index (g, firsts)
+    for (i = 0; i < n_members; i++)
+      if (members[i].table_id == members[firsts[g]].table_id)
+	vec_add1 (order, i);
+
   vlib_worker_thread_barrier_sync (vm);
 
   p = l2_prot_get (sw_if_index);
@@ -831,6 +978,12 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
       u64 id;
       uword sub;
 
+      /* bufmon, for one, can hold the buffer callbacks */
+      if (sonic_ext_vnet_buf_ref (vm))
+	{
+	  rv = VNET_API_ERROR_RSRC_IN_USE;
+	  goto done;
+	}
       pool_get_zero (sem->l2_prots, p);
       p->sw_if_index = sw_if_index;
       is_new = 1;
@@ -860,25 +1013,28 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
   vec_set_len (new_members, n_members);
   for (i = 0; i < n_members; i++)
     {
-      vnet_hw_interface_t *thi =
-	vnet_get_sup_hw_interface (vnm, members[i].tunnel_sw_if_index);
+      vnet_hw_interface_t *thi;
 
+      in = members + order[i];
+      thi = vnet_get_sup_hw_interface (vnm, in->tunnel_sw_if_index);
       m = vec_elt_at_index (new_members, i);
-      m->tunnel_sw_if_index = members[i].tunnel_sw_if_index;
-      mac_address_copy (&m->dst_mac, &members[i].dst_mac);
+      m->tunnel_sw_if_index = in->tunnel_sw_if_index;
+      mac_address_copy (&m->dst_mac, &in->dst_mac);
+      m->table_id = in->table_id;
+      mac_address_copy (&m->src_mac, &in->src_mac);
       for (k = 0; k < SONIC_EXT_L2_PROT_N_ARCS; k++)
 	m->next_index[k] = vlib_node_add_next (vm, l2_prot_nodes[k]->index,
 					       thi->output_node_index);
     }
 
   /* The new members are held before the old ones are released, so a tunnel
-   * in both keeps its marking. As with the output arcs above, the input arc
-   * is turned back on in case the tunnel left and rejoined a bridge domain. */
+   * in both keeps its marking and peer id. As with the output arcs above, the
+   * input arc is turned back on in case the tunnel left and rejoined a bridge
+   * domain. */
   vec_foreach_index (i, new_members)
     {
-      u32 tun = vec_elt (new_members, i).tunnel_sw_if_index;
-
-      rv = l2_prot_peer_hold (tun);
+      m = vec_elt_at_index (new_members, i);
+      rv = l2_prot_peer_hold (m->tunnel_sw_if_index);
       if (rv)
 	{
 	  vec_set_len (new_members, i);
@@ -888,17 +1044,22 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
 	    l2_prot_free (p);
 	  goto done;
 	}
-      l2input_intf_bitmap_enable (tun, L2INPUT_FEAT_INPUT_FEAT_ARC, 1);
+      m->peer_id = vec_elt (sem->l2_prot_peer_ids, m->tunnel_sw_if_index);
+      l2input_intf_bitmap_enable (m->tunnel_sw_if_index,
+				  L2INPUT_FEAT_INPUT_FEAT_ARC, 1);
     }
 
   l2_prot_peer_release_members (p->members);
   vec_free (p->members);
   p->members = new_members;
-  mac_address_copy (&p->src_mac, src_mac);
+  l2_prot_index_vrfs (p);
   p->active = active;
 
 done:
   vlib_worker_thread_barrier_release (vm);
+out:
+  vec_free (firsts);
+  vec_free (order);
   return rv;
 }
 
@@ -962,22 +1123,21 @@ l2_prot_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
 
   pool_foreach (p, sem->l2_prots)
     {
+      u32 n = vec_len (p->members);
+
       for (i = 0; i < vec_len (p->members);)
 	{
 	  if (p->members[i].tunnel_sw_if_index == sw_if_index)
-	    vec_del1 (p->members, i);
+	    vec_delete (p->members, 1, i);
 	  else
 	    i++;
 	}
+      if (vec_len (p->members) != n)
+	l2_prot_index_vrfs (p);
     }
   if (sw_if_index < vec_len (sem->l2_prot_peer_refs) &&
       sem->l2_prot_peer_refs[sw_if_index])
-    {
-      l2_prot_feats_enable_disable (
-	l2_prot_peer_arcs, ARRAY_LEN (l2_prot_peer_arcs), sw_if_index, 0);
-      sem->l2_prot_peer_refs[sw_if_index] = 0;
-      ip46_address_reset (&sem->l2_prot_peer_addrs[sw_if_index]);
-    }
+    l2_prot_peer_unmark (sw_if_index);
 
 done:
   vlib_worker_thread_barrier_release (vm);
@@ -991,8 +1151,8 @@ sonic_ext_l2_protection_command_fn (vlib_main_t *vm, unformat_input_t *input,
 				    vlib_cli_command_t *cmd)
 {
   vnet_main_t *vnm = vnet_get_main ();
+  /* table and src-mac apply to the members that follow them */
   sonic_ext_l2_prot_member_t *members = 0, member = {};
-  mac_address_t src_mac = {};
   u32 sw_if_index = ~0;
   u8 active = 0, is_del = 0, have_src_mac = 0;
   clib_error_t *error = 0;
@@ -1010,13 +1170,22 @@ sonic_ext_l2_protection_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	active = 1;
       else if (unformat (input, "standby"))
 	active = 0;
+      else if (unformat (input, "table %u", &member.table_id))
+	have_src_mac = 0;
       else if (unformat (input, "src-mac %U", unformat_mac_address_t,
-			 &src_mac))
+			 &member.src_mac))
 	have_src_mac = 1;
       else if (unformat (input, "member %U %U", unformat_vnet_sw_interface,
 			 vnm, &member.tunnel_sw_if_index,
 			 unformat_mac_address_t, &member.dst_mac))
-	vec_add1 (members, member);
+	{
+	  if (!have_src_mac)
+	    {
+	      error = clib_error_return (0, "src-mac required");
+	      goto done;
+	    }
+	  vec_add1 (members, member);
+	}
       else
 	{
 	  error = clib_error_return (0, "unknown input '%U'",
@@ -1030,15 +1199,10 @@ sonic_ext_l2_protection_command_fn (vlib_main_t *vm, unformat_input_t *input,
       error = clib_error_return (0, "interface required");
       goto done;
     }
-  if (!is_del && !have_src_mac)
-    {
-      error = clib_error_return (0, "src-mac required");
-      goto done;
-    }
 
   rv = is_del ? sonic_ext_l2_protection_del (sw_if_index) :
-		sonic_ext_l2_protection_set (sw_if_index, active, &src_mac,
-					     members, vec_len (members));
+		sonic_ext_l2_protection_set (sw_if_index, active, members,
+					     vec_len (members));
   if (rv)
     error = clib_error_return (0, "failed: %U", format_vnet_api_errno, rv);
 
@@ -1050,7 +1214,8 @@ done:
 VLIB_CLI_COMMAND (sonic_ext_l2_protection_command, static) = {
   .path = "sonic-ext l2-protection",
   .short_help = "sonic-ext l2-protection <interface> [active|standby] "
-		"src-mac <mac> [member <vxlan-tunnel> <peer-router-mac>]... | "
+		"[[table <id>] src-mac <mac> "
+		"[member <vxlan-tunnel> <peer-router-mac>]...]... | "
 		"<interface> del",
   .function = sonic_ext_l2_protection_command_fn,
 };
@@ -1063,23 +1228,32 @@ show_sonic_ext_l2_protection_command_fn (vlib_main_t *vm,
   sonic_ext_main_t *sem = &sonic_ext_main;
   vnet_main_t *vnm = vnet_get_main ();
   sonic_ext_l2_prot_member_t *m;
+  sonic_ext_l2_prot_vrf_t *v;
   sonic_ext_l2_prot_t *p;
-  u32 *tx;
+  u32 *tx, i;
 
   pool_foreach (p, sem->l2_prots)
     {
-      vlib_cli_output (vm, "%U: %s, src-mac %U", format_vnet_sw_if_index_name,
-		       vnm, p->sw_if_index, p->active ? "active" : "standby",
-		       format_mac_address_t, &p->src_mac);
+      vlib_cli_output (vm, "%U: %s", format_vnet_sw_if_index_name, vnm,
+		       p->sw_if_index, p->active ? "active" : "standby");
       vlib_cli_output (vm, "  covers:");
       vec_foreach (tx, p->tx_sw_if_indices)
 	vlib_cli_output (vm, "    %U", format_vnet_sw_if_index_name, vnm,
 			 tx[0]);
       vlib_cli_output (vm, "  members: %u", vec_len (p->members));
-      vec_foreach (m, p->members)
-	vlib_cli_output (vm, "    %U %U", format_vnet_sw_if_index_name, vnm,
-			 m->tunnel_sw_if_index, format_mac_address_t,
-			 &m->dst_mac);
+      vec_foreach (v, p->vrfs)
+	{
+	  vlib_cli_output (vm, "    table %u, src-mac %U: %u", v->table_id,
+			   format_mac_address_t, &v->src_mac, v->n_members);
+	  for (i = v->first; i < v->first + v->n_members; i++)
+	    {
+	      m = vec_elt_at_index (p->members, i);
+	      vlib_cli_output (vm, "      %U %U (peer %u)",
+			       format_vnet_sw_if_index_name, vnm,
+			       m->tunnel_sw_if_index, format_mac_address_t,
+			       &m->dst_mac, m->peer_id);
+	    }
+	}
     }
   return 0;
 }
