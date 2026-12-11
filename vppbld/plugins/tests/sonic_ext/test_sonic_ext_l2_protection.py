@@ -596,13 +596,19 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
 
     def test_feature_order(self):
         """marking runs before the L2 input ACLs, protection after the output
-        ones"""
+        ACLs and isolation groups"""
         arcs, arc = {}, None
         for line in self.vapi.cli("show features").splitlines():
             if line.endswith(":") and not line.startswith(" "):
                 arc = arcs.setdefault(line[:-1], [])
             elif arc is not None and line.strip():
                 arc.append(line.strip())
+        for af in ("ip4", "ip6", "nonip"):
+            out = arcs["l2-output-" + af]
+            self.assertLess(
+                out.index("sonic-ext-l2-isolation-" + af),
+                out.index("sonic-ext-l2-protection-" + af),
+            )
         for af in ("ip4", "ip6"):
             out = arcs["l2-output-" + af]
             self.assertLess(
@@ -626,6 +632,30 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
         for p in pkts:
             p[IP].dst = "10.2.0.6"
         self.expect_protected(pkts)
+
+    def test_isolation_group(self):
+        """a frame isolated from the protected interface is not protected"""
+        group = 7
+        self.vapi.sonic_ext_isolation_group_add_del(group_id=group, is_add=True)
+        self.vapi.sonic_ext_isolation_group_member_add_del(
+            group_id=group, sw_if_index=self.pg1.sw_if_index, is_add=True
+        )
+        self.vapi.sonic_ext_isolation_group_bind(
+            sw_if_index=self.pg2.sw_if_index, group_id=group
+        )
+        try:
+            self.protect(self.pg1)
+            self.expect_dropped(self.flows4())
+            self.expect_dropped([self.pkt6()])
+        finally:
+            self.vapi.sonic_ext_isolation_group_bind(
+                sw_if_index=self.pg2.sw_if_index, group_id=0xFFFFFFFF
+            )
+            self.vapi.sonic_ext_isolation_group_member_add_del(
+                group_id=group, sw_if_index=self.pg1.sw_if_index, is_add=False
+            )
+            self.vapi.sonic_ext_isolation_group_add_del(group_id=group, is_add=False)
+        self.expect_protected(self.flows4())
 
     def test_arc_of_the_tags(self):
         """the frame's L2 output arc, from the tags VPP parsed, decides"""
