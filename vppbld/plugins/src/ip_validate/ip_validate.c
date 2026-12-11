@@ -144,6 +144,30 @@ ip_validate_init (vlib_main_t *vm)
 
 VLIB_INIT_FUNCTION (ip_validate_init);
 
+static void
+ip_validate_mtu_update (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
+{
+  ip_validate_main_t *sm = &ip_validate_main;
+
+  vec_validate_init_empty (sm->ip4_mtu_by_sw_if_index, sw_if_index, ~0);
+  vec_validate_init_empty (sm->ip6_mtu_by_sw_if_index, sw_if_index, ~0);
+
+  sm->ip4_mtu_by_sw_if_index[sw_if_index] =
+    is_add ? vnet_sw_interface_get_mtu (vnm, sw_if_index, VNET_MTU_IP4) : ~0;
+  sm->ip6_mtu_by_sw_if_index[sw_if_index] =
+    is_add ? vnet_sw_interface_get_mtu (vnm, sw_if_index, VNET_MTU_IP6) : ~0;
+}
+
+static clib_error_t *
+ip_validate_sw_interface_mtu_change (vnet_main_t *vnm, u32 sw_if_index,
+				     u32 flags)
+{
+  ip_validate_mtu_update (vnm, sw_if_index, 1 /* is_add */);
+  return 0;
+}
+
+VNET_SW_INTERFACE_MTU_CHANGE_FUNCTION (ip_validate_sw_interface_mtu_change);
+
 /*
  * Auto-enable validation on every interface as it is created.
  * This is the intended production mechanism — no explicit API call is
@@ -154,6 +178,7 @@ static clib_error_t *
 ip_validate_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index,
                                         u32 is_add)
 {
+  ip_validate_mtu_update (vnm, sw_if_index, is_add);
   vnet_feature_enable_disable ("ip4-unicast", "ip4-validate",
                                sw_if_index, is_add, 0, 0);
   vnet_feature_enable_disable ("ip6-unicast", "ip6-validate",

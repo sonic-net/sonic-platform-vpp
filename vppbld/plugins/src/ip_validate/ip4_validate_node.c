@@ -51,7 +51,8 @@ format_ip4_validate_trace (u8 *s, va_list *args)
   _ (SRC_LINK_LOCAL, "source address is link-local")                          \
   _ (DST_LOOPBACK, "destination address is loopback")                        \
   _ (DST_LINK_LOCAL, "destination address is link-local")                    \
-  _ (L2_MCAST_BCAST, "unicast IP with multicast~broadcast L2 destination")
+  _ (L2_MCAST_BCAST, "unicast IP with multicast~broadcast L2 destination")  \
+  _ (MTU_EXCEEDED, "packet exceeds ingress interface MTU")
 
 typedef enum
 {
@@ -87,6 +88,15 @@ ip4_validate_x1 (vlib_buffer_t *b, u16 *next)
   u32 src, dst;
 
   vnet_feature_next (&feat_next, b);
+
+  if (PREDICT_FALSE (ip_validate_exceeds_rx_mtu (
+	ip_validate_main.ip4_mtu_by_sw_if_index,
+	vnet_buffer (b)->sw_if_index[VLIB_RX],
+	clib_net_to_host_u16 (ip->length))))
+    {
+      *next = IP4_VALIDATE_NEXT_DROP;
+      return IP4_VALIDATE_ERROR_MTU_EXCEEDED;
+    }
 
   src = clib_net_to_host_u32 (ip->src_address.as_u32);
   dst = clib_net_to_host_u32 (ip->dst_address.as_u32);

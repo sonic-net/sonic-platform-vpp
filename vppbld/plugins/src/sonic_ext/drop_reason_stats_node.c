@@ -43,7 +43,8 @@
   _ (SIP_CLASS_E, "SIP_CLASS_E")                                              \
   _ (SIP_UNSPECIFIED, "SIP_UNSPECIFIED")                                      \
   _ (DIP_LOOPBACK, "DIP_LOOPBACK")                                            \
-  _ (UC_DIP_MC_DMAC, "UC_DIP_MC_DMAC")
+  _ (UC_DIP_MC_DMAC, "UC_DIP_MC_DMAC")                                        \
+  _ (EXCEEDS_L3_MTU, "EXCEEDS_L3_MTU")
 
 typedef enum
 {
@@ -99,6 +100,10 @@ static const sonic_ext_drop_reason_map_t sonic_ext_drop_reason_map[] = {
     SONIC_EXT_DROP_REASON_DIP_LOOPBACK },
   { "ip6-validate", "unicast IP with multicast~broadcast L2 destination",
     SONIC_EXT_DROP_REASON_UC_DIP_MC_DMAC },
+  { "ip4-validate", "packet exceeds ingress interface MTU",
+    SONIC_EXT_DROP_REASON_EXCEEDS_L3_MTU },
+  { "ip6-validate", "packet exceeds ingress interface MTU",
+    SONIC_EXT_DROP_REASON_EXCEEDS_L3_MTU },
 };
 
 typedef struct
