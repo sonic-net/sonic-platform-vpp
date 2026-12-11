@@ -460,23 +460,28 @@ l2_prot_node_registration (sonic_ext_l2_protection_ip6_node,
 l2_prot_node_registration (sonic_ext_l2_protection_nonip_node,
 			   "sonic-ext-l2-protection-nonip");
 
+/* After the egress filters, so a frame they drop is not sent to a peer
+ * either: an isolated frame redirected to a peer could come back. */
 VNET_FEATURE_INIT (sonic_ext_l2_protection_ip4_feat, static) = {
   .arc_name = "l2-output-ip4",
   .node_name = "sonic-ext-l2-protection-ip4",
-  .runs_after = VNET_FEATURES ("acl-plugin-out-ip4-l2"),
+  .runs_after = VNET_FEATURES ("acl-plugin-out-ip4-l2",
+			       "sonic-ext-l2-isolation-ip4"),
   .runs_before = VNET_FEATURES ("l2-output-feat-arc-end"),
 };
 
 VNET_FEATURE_INIT (sonic_ext_l2_protection_ip6_feat, static) = {
   .arc_name = "l2-output-ip6",
   .node_name = "sonic-ext-l2-protection-ip6",
-  .runs_after = VNET_FEATURES ("acl-plugin-out-ip6-l2"),
+  .runs_after = VNET_FEATURES ("acl-plugin-out-ip6-l2",
+			       "sonic-ext-l2-isolation-ip6"),
   .runs_before = VNET_FEATURES ("l2-output-feat-arc-end"),
 };
 
 VNET_FEATURE_INIT (sonic_ext_l2_protection_nonip_feat, static) = {
   .arc_name = "l2-output-nonip",
   .node_name = "sonic-ext-l2-protection-nonip",
+  .runs_after = VNET_FEATURES ("sonic-ext-l2-isolation-nonip"),
   .runs_before = VNET_FEATURES ("l2-output-feat-arc-end"),
 };
 
