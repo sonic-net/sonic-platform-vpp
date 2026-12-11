@@ -311,14 +311,14 @@ plugins {
 # }
 
 ## Statistics Segment
-# statseg {
+statseg {
+    size 128M
     # socket-name <filename>, name of the stats segment socket
     #     defaults to /run/vpp/stats.sock
-    # size <nnn>[KMG], size of the stats segment, defaults to 32mb
     # page-size <nnn>, page size, ie. 2m, defaults to 4k
     # per-node-counters on | off, defaults to none
     # update-interval <f64-seconds>, sets the segment scrape / update interval
-# }
+}
 
 ## L2 FIB
 l2fib {
