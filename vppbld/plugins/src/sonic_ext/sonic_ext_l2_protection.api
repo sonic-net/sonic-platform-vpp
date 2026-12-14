@@ -27,9 +27,9 @@ import "vnet/ethernet/ethernet_types.api";
 
 /** \brief One protection member: a VXLAN tunnel to a peer for one VRF, and
     the inner MACs of the frames of that VRF sent through it.
-    @param tunnel_sw_if_index - the VXLAN tunnel interface: unicast, and
-           decapsulating to l2-input. A decap-any tunnel also receives what
-           other VTEPs send; only what its peer sends counts as from the peer
+    @param tunnel_sw_if_index - the VXLAN tunnel interface: unicast, not
+           decap-any, and decapsulating to l2-input. All that it receives
+           counts as from the peer
     @param dst_mac - the peer's router MAC
     @param table_id - the VRF (IP table id) whose frames it carries: that of
            the BVI of the frame's bridge domain, 0 without a BVI

@@ -9,9 +9,10 @@ flow among the members of the frame's VRF (that of its bridge domain's BVI),
 untagged, with the inner DMAC set to the peer's router MAC and the inner SMAC
 to the VRF's local router MAC. Inactive entries pass frames through. Frames
 that came in over a member tunnel of the entry, bridged or routed, are not
-protected again by that entry: it drops them. Frames that a decap-any member
-received from another VTEP, or from a member of another entry only, are
-protected as usual. Members are VXLAN tunnels.
+protected again by that entry: it drops them. Frames from another VTEP, or
+from a member of another entry only, are protected as usual. Members are
+VXLAN tunnels that keep their exact key, so they receive from their peer only;
+a decap-any tunnel, which also receives from other VTEPs, cannot be one.
 
 Topology:
 
@@ -59,6 +60,7 @@ PEER_RMACS = ["02:00:00:00:00:a1", "02:00:00:00:00:a2"]
 
 BOND_MODE_XOR = 3
 VXLAN_DECAP_ANY_L2 = (1 << 31) | 1
+VXLAN_L3_PROMISC_L2 = (1 << 30) | 1
 
 # VNET_API_ERROR_*
 NO_SUCH_ENTRY = -6
@@ -81,7 +83,6 @@ NO_MEMBER = "frames dropped: protection active with no member in the VRF"
 NON_IP = "non-IP frames dropped on the protection path"
 FROM_PEER = "frames from a peer dropped on the protection path"
 MARKED = "frames received from a protection peer"
-OTHER_VTEP = "frames a member tunnel received from another VTEP"
 
 
 def member(tun, rmac, table_id=0, src_mac=ROUTER_MAC):
@@ -732,6 +733,14 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
             decap_next_index=0,
         )
         no_l2.add_vpp_config()
+        decap_any = VppVxlanTunnel(
+            self,
+            src=self.pg0.local_ip4,
+            dst=self.pg0.remote_hosts[0].ip4,
+            vni=VNI + 3,
+            decap_next_index=VXLAN_DECAP_ANY_L2,
+        )
+        decap_any.add_vpp_config()
         tun0, _, rmac0 = self.peers[0]
         tun1, _, rmac1 = self.peers[1]
         try:
@@ -778,6 +787,18 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
                         ]
                     ),
                 ),
+                # ... and only the peer
+                (
+                    INVALID_SW_IF_INDEX_2,
+                    dict(
+                        members=[
+                            {
+                                "tunnel_sw_if_index": decap_any.sw_if_index,
+                                "dst_mac": PEER_RMACS[0],
+                            }
+                        ]
+                    ),
+                ),
                 # The members of a VRF send with one router MAC
                 (
                     INVALID_VALUE_3,
@@ -809,6 +830,7 @@ class TestSonicExtL2Protection(SonicExtL2ProtectionBase):
                 )
             self.assertEqual(rv.retval, NO_SUCH_ENTRY)
         finally:
+            decap_any.remove_vpp_config()
             no_l2.remove_vpp_config()
             mcast.remove_vpp_config()
             subif.remove_vpp_config()
@@ -912,10 +934,11 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
             "/err/sonic-ext-l2-protection-peer-ip4/%s" % what
         )
 
-    def decap_any(self, i, local, remote, rmac):
-        """A decap-any VXLAN tunnel to remote, bridged, as peer i"""
+    def promiscuous(self, i, local, remote, rmac):
+        """An L3-promiscuous VXLAN tunnel to remote, bridged, as peer i, as a
+        route next hop into an L3 VNI is"""
         tun = VppVxlanTunnel(
-            self, src=local, dst=remote, vni=VNI, decap_next_index=VXLAN_DECAP_ANY_L2
+            self, src=local, dst=remote, vni=VNI, decap_next_index=VXLAN_L3_PROMISC_L2
         )
         tun.add_vpp_config()
         tun.admin_up()
@@ -924,6 +947,17 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
         else:
             self.peers.append((tun, remote, rmac))
         self.bridge_tunnel(i)
+
+    def decap_term(self, local, remote):
+        """A bridged decap-any VXLAN tunnel: what VTEPs without a tunnel of
+        their own send lands on it"""
+        tun = VppVxlanTunnel(
+            self, src=local, dst=remote, vni=VNI, decap_next_index=VXLAN_DECAP_ANY_L2
+        )
+        tun.add_vpp_config()
+        tun.admin_up()
+        VppBridgeDomainPort(self, self.bd, tun).add_vpp_config()
+        return tun
 
     def bridge_tunnel(self, i, bd=None):
         tun = self.peers[i][0]
@@ -1084,45 +1118,34 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
         self.protect(self.pg1, active=True)
         self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
 
-    def test_decap_any_other_vtep(self):
-        """a decap-any member marks only what its peer sends"""
-        old, ip, rmac = self.peers[0]
-        old.remove_vpp_config()
-        self.decap_any(0, self.pg0.local_ip4, ip, rmac)
+    def test_other_vtep(self):
+        """an L3-promiscuous member marks what its peer sends; what other
+        VTEPs send lands on the decap-any term and is protected"""
+        for i in (0, 1):
+            old, ip, rmac = self.peers[i]
+            old.remove_vpp_config()
+            self.promiscuous(i, self.pg0.local_ip4, ip, rmac)
+        self.decap_term(self.pg0.local_ip4, "192.0.2.255")
         self.protect(self.pg1, active=True)
 
-        # Another VTEP, through the wildcard
+        for i in (0, 1):
+            marked = self.marked()
+            self.send_and_assert_no_replies(self.pg0, self.peer_flows(i), remark="from a peer")
+            self.assertEqual(self.marked(), marked + N_PKTS)
+
         other = str(ip_address(self.peers[1][1]) + 1)
         pkts = [self.from_vtep(other, p[VXLAN].payload) for p in self.peer_flows(0)]
-        marked, others = self.marked(), self.marked(OTHER_VTEP)
+        marked = self.marked()
         before = self.counter("ip4", PROTECTED)
         rx = self.send_and_expect(self.pg0, pkts, self.pg0)
         for p in rx:
             self.assertIn(p[IP].dst, [ip for _, ip, _ in self.peers])
         self.assertEqual(self.counter("ip4", PROTECTED), before + N_PKTS)
         self.assertEqual(self.marked(), marked)
-        self.assertEqual(self.marked(OTHER_VTEP), others + N_PKTS)
 
-        # The peer itself
-        self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
-        self.assertEqual(self.marked(), marked + N_PKTS)
-
-        # Both decap-any, as route next hops into an L3 VNI can make them:
-        # each still takes what its own peer sends, ahead of the wildcard
-        old, ip, rmac = self.peers[1]
-        old.remove_vpp_config()
-        self.decap_any(1, self.pg0.local_ip4, ip, rmac)
-        self.protect(self.pg1, active=True)
-        for i in (0, 1):
-            marked = self.marked()
-            self.send_and_assert_no_replies(self.pg0, self.peer_flows(i), remark="from a peer")
-            self.assertEqual(self.marked(), marked + N_PKTS)
-        others = self.marked(OTHER_VTEP)
-        self.send_and_expect(self.pg0, pkts, self.pg0)
-        self.assertEqual(self.marked(OTHER_VTEP), others + N_PKTS)
-
-    def test_decap_any_other_vtep_ip6(self):
-        """a decap-any member over IPv6 marks only what its peer sends"""
+    def test_other_vtep_ip6(self):
+        """over IPv6, an L3-promiscuous member marks what its peer sends and
+        what another VTEP sends is protected"""
         self.pg0.config_ip6()
         self.addCleanup(self.pg0.unconfig_ip6)
         self.vapi.sw_interface_ip6nd_ra_config(sw_if_index=self.pg0.sw_if_index, suppress=1)
@@ -1130,7 +1153,8 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
         VppNeighbor(
             self, self.pg0.sw_if_index, peer.mac, peer.ip6, is_static=True
         ).add_vpp_config()
-        self.decap_any(2, self.pg0.local_ip6, peer.ip6, PEER_RMACS[0])
+        self.promiscuous(2, self.pg0.local_ip6, peer.ip6, PEER_RMACS[0])
+        self.decap_term(self.pg0.local_ip6, "2001:db8::ff")
         self.protect(self.pg1, active=True, peers=[2])
 
         self.send_and_assert_no_replies(self.pg0, self.peer_flows(2), remark="from a peer")

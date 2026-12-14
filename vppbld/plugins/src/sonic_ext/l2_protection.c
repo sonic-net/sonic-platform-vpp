@@ -45,11 +45,11 @@
  * forth until the TTL runs out. Routing in between replaces the RX interface,
  * so the peer-marking nodes, first on the l2-input-ip4/ip6 arcs of every
  * member tunnel, record the tunnel's peer id in the buffer's side-band
- * (sonic_ext_vnet_buf.h) for what the tunnel receives from its peer VTEP.
- * A tunnel that decapsulates for any source (VXLAN decap-any) also receives
- * what other VTEPs send: the outer source tells them apart. Frames from
- * other VTEPs, from tunnels that are not members of the entry, and from
- * ports are protected as usual. Members are unicast VXLAN tunnels.
+ * (sonic_ext_vnet_buf.h) for everything the tunnel receives. Members are
+ * unicast VXLAN tunnels that keep their exact key, so they receive from their
+ * peer VTEP only: a tunnel that decapsulates for any source (VXLAN decap-any)
+ * cannot be one. Frames from other VTEPs, from tunnels that are not members
+ * of the entry, and from ports are protected as usual.
  *
  * Side-band slots do not follow a frame into the copies l2-flood makes of it,
  * so a flooded copy of a frame from a peer can be protected once more. The
@@ -491,7 +491,6 @@ typedef struct
 {
   u32 rx_sw_if_index;
   u16 peer_id;
-  u8 marked;
 } l2_prot_peer_trace_t;
 
 static u8 *
@@ -501,16 +500,12 @@ format_l2_prot_peer_trace (u8 *s, va_list *args)
   CLIB_UNUSED (vlib_node_t * node) = va_arg (*args, vlib_node_t *);
   l2_prot_peer_trace_t *t = va_arg (*args, l2_prot_peer_trace_t *);
 
-  if (!t->marked)
-    return format (s, "SONIC-EXT-L2-PROTECTION-PEER: rx %d from another VTEP",
-		   t->rx_sw_if_index);
   return format (s, "SONIC-EXT-L2-PROTECTION-PEER: rx %d marked peer %u",
 		 t->rx_sw_if_index, t->peer_id);
 }
 
 #define foreach_l2_prot_peer_error                                            \
-  _ (MARKED, "frames received from a protection peer")                       \
-  _ (OTHER_VTEP, "frames a member tunnel received from another VTEP")
+  _ (MARKED, "frames received from a protection peer")
 
 typedef enum
 {
@@ -526,66 +521,12 @@ static char *l2_prot_peer_error_strings[] = {
 #undef _
 };
 
-/* VXLAN decap leaves the outer IP, UDP and VXLAN headers in front of the
- * inner frame. It takes the outer IPv4 header to have no options. No L2
- * input feature ahead of the arc moves current_data. */
-#define L2_PROT_VXLAN4_OUTER                                                  \
-  (sizeof (ip4_header_t) + sizeof (udp_header_t) + sizeof (vxlan_header_t))
-#define L2_PROT_VXLAN6_OUTER                                                  \
-  (sizeof (ip6_header_t) + sizeof (udp_header_t) + sizeof (vxlan_header_t))
-
-/*
- * Whether a frame that member tunnel rx received came from the tunnel's peer
- * VTEP, by the outer source. When the outer header is not where VXLAN leaves
- * it, the frame is taken to come from the peer: dropping it is the safe side.
- */
-static_always_inline int
-l2_prot_from_peer (sonic_ext_main_t *sem, vlib_buffer_t *b, u32 rx)
-{
-  const ip46_address_t *peer;
-  i32 off;
-  u8 *outer;
-
-  if (rx >= vec_len (sem->l2_prot_peer_addrs))
-    return 1;
-  peer = vec_elt_at_index (sem->l2_prot_peer_addrs, rx);
-  if (ip46_address_is_zero (peer))
-    return 1;
-
-  off = ip46_address_is_ip4 (peer) ? L2_PROT_VXLAN4_OUTER :
-				     L2_PROT_VXLAN6_OUTER;
-  if (b->current_data - off < -VLIB_BUFFER_PRE_DATA_SIZE)
-    return 1;
-  outer = (u8 *) vlib_buffer_get_current (b) - off;
-
-  if (ip46_address_is_ip4 (peer))
-    {
-      ip4_header_t *ip4 = (ip4_header_t *) outer;
-
-      if (ip4->ip_version_and_header_length != 0x45 ||
-	  ip4->protocol != IP_PROTOCOL_UDP)
-	return 1;
-      return ip4->src_address.as_u32 == peer->ip4.as_u32;
-    }
-  else
-    {
-      ip6_header_t *ip6 = (ip6_header_t *) outer;
-
-      if ((clib_net_to_host_u32 (
-	     ip6->ip_version_traffic_class_and_flow_label) >>
-	   28) != 6 ||
-	  ip6->protocol != IP_PROTOCOL_UDP)
-	return 1;
-      return ip6_address_is_equal (&ip6->src_address, &peer->ip6);
-    }
-}
-
 static_always_inline uword
 l2_prot_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 		     vlib_frame_t *frame)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
-  u32 n_left_from, *from, n_marked = 0;
+  u32 n_left_from, *from;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
   u16 nexts[VLIB_FRAME_SIZE], *next;
 
@@ -600,19 +541,14 @@ l2_prot_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
     {
       u32 rx = vnet_buffer (b[0])->sw_if_index[VLIB_RX];
       u16 peer_id = vec_elt (sem->l2_prot_peer_ids, rx);
-      int marked = l2_prot_from_peer (sem, b[0], rx);
       sonic_ext_vnet_buf_t *sb;
       u32 fnext = 0;
 
-      if (marked)
-	{
-	  /* The bit first: the first set of an incarnation resets the slot */
-	  sb = sonic_ext_vnet_buf_flags_set (
-	    vm, b[0], SONIC_EXT_VNET_BUF_PROTECTION_PEER,
-	    SONIC_EXT_VNET_BUF_PROTECTION_PEER);
-	  sb->protection_peer = peer_id;
-	  n_marked++;
-	}
+      /* The bit first: the first set of an incarnation resets the slot */
+      sb = sonic_ext_vnet_buf_flags_set (vm, b[0],
+					 SONIC_EXT_VNET_BUF_PROTECTION_PEER,
+					 SONIC_EXT_VNET_BUF_PROTECTION_PEER);
+      sb->protection_peer = peer_id;
       vnet_feature_next (&fnext, b[0]);
       next[0] = (u16) fnext;
 
@@ -623,7 +559,6 @@ l2_prot_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	    vlib_add_trace (vm, node, b[0], sizeof (*t));
 	  t->rx_sw_if_index = rx;
 	  t->peer_id = peer_id;
-	  t->marked = marked;
 	}
 
       b += 1;
@@ -632,13 +567,8 @@ l2_prot_peer_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
     }
 
   vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
-  if (n_marked)
-    vlib_node_increment_counter (vm, node->node_index,
-				 L2_PROT_PEER_ERROR_MARKED, n_marked);
-  if (n_marked != frame->n_vectors)
-    vlib_node_increment_counter (vm, node->node_index,
-				 L2_PROT_PEER_ERROR_OTHER_VTEP,
-				 frame->n_vectors - n_marked);
+  vlib_node_increment_counter (vm, node->node_index, L2_PROT_PEER_ERROR_MARKED,
+			       frame->n_vectors);
 
   return frame->n_vectors;
 }
@@ -776,13 +706,10 @@ l2_prot_peer_hold (u32 tun)
       *pt = tun;
       vec_validate (sem->l2_prot_peer_ids, tun);
       sem->l2_prot_peer_ids[tun] = id;
-      vec_validate (sem->l2_prot_peer_addrs, tun);
-      sem->l2_prot_peer_addrs[tun] = l2_prot_vxlan_tunnel (tun)->dst;
       rv = l2_prot_feats_enable_disable (
 	l2_prot_peer_arcs, ARRAY_LEN (l2_prot_peer_arcs), tun, 1);
       if (rv)
 	{
-	  ip46_address_reset (&sem->l2_prot_peer_addrs[tun]);
 	  pool_put (sem->l2_prot_peer_tunnels, pt);
 	  return rv;
 	}
@@ -800,7 +727,6 @@ l2_prot_peer_unmark (u32 tun)
   l2_prot_feats_enable_disable (l2_prot_peer_arcs,
 				ARRAY_LEN (l2_prot_peer_arcs), tun, 0);
   pool_put_index (sem->l2_prot_peer_tunnels, sem->l2_prot_peer_ids[tun]);
-  ip46_address_reset (&sem->l2_prot_peer_addrs[tun]);
   sem->l2_prot_peer_refs[tun] = 0;
 }
 
@@ -943,12 +869,12 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
       /* A member through the protected interface would loop */
       if (vnet_get_sup_sw_interface (vnm, tun)->sw_if_index == sw_if_index)
 	return VNET_API_ERROR_INVALID_VALUE_2;
-      /* The peer marking reads the outer header that VXLAN leaves. It runs
-       * on the L2 input arcs, which a tunnel that decapsulates elsewhere
-       * never reaches, and matches the outer source with the tunnel's
-       * destination, which for a multicast tunnel is the group. */
+      /* The peer marking runs on the L2 input arcs, which a tunnel that
+       * decapsulates elsewhere never reaches, and marks all that the tunnel
+       * receives: a multicast or decap-any tunnel also receives from VTEPs
+       * other than the peer. */
       t = l2_prot_vxlan_tunnel (tun);
-      if (!t || ip46_address_is_multicast (&t->dst) ||
+      if (!t || ip46_address_is_multicast (&t->dst) || t->decap_any ||
 	  t->decap_next_index != VXLAN_INPUT_NEXT_L2_INPUT)
 	return VNET_API_ERROR_INVALID_SW_IF_INDEX_2;
     }

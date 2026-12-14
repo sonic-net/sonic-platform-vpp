@@ -479,10 +479,6 @@ typedef struct
   /* Per member tunnel sw_if_index, its peer id: what the peer-marking nodes
    * write into the side-band. Set while l2_prot_peer_refs is not 0. */
   u16 *l2_prot_peer_ids;
-  /* Per member tunnel sw_if_index, its peer's VTEP address, which the
-   * peer-marking nodes match with the outer source: a decap-any tunnel also
-   * receives what other VTEPs send. Set while l2_prot_peer_refs is not 0. */
-  ip46_address_t *l2_prot_peer_addrs;
   /* Pool of the peer ids in use; each element is its tunnel sw_if_index. */
   u32 *l2_prot_peer_tunnels;
 
