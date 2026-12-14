@@ -1,0 +1,83 @@
+load("@rules_python//python:py_test.bzl", "py_test")
+load("@sonic_build_infra//deb:sonic_deb.bzl", "sonic_deb")
+load("@sonic_build_infra//oci:runtime_packages.bzl", "runtime_packages")
+load("@tar.bzl//tar:tar.bzl", "tar")
+
+package(default_visibility = ["//visibility:public"])
+
+genrule(
+    name = "changelog",
+    srcs = ["debian/changelog"],
+    outs = ["changelog.gz"],
+    tools = ["@sonic_build_infra//tools/build_tools:pigz"],
+    cmd = "$(location @sonic_build_infra//tools/build_tools:pigz) -n -9 -c $(location debian/changelog) > $@",
+)
+
+tar(
+    name = "runtime",
+    srcs = [
+        "files/etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init",
+        "files/service/vpp-port-config.service",
+        "files/usr/bin/vpp_ports_setup.sh",
+        "files/usr/bin/vppcfg_load.py",
+        ":changelog",
+    ],
+    mtree = [
+        "./lib/systemd/system/vpp-port-config.service type=file uid=0 gid=0 mode=0644 time=0 content=$(location files/service/vpp-port-config.service)",
+        "./etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init type=file uid=0 gid=0 mode=0755 time=0 content=$(location files/etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init)",
+        "./usr/bin/vpp_ports_setup.sh type=file uid=0 gid=0 mode=0755 time=0 content=$(location files/usr/bin/vpp_ports_setup.sh)",
+        "./usr/bin/vppcfg_load.py type=file uid=0 gid=0 mode=0755 time=0 content=$(location files/usr/bin/vppcfg_load.py)",
+        "./usr/share/doc/platform-modules-vpp/changelog.gz type=file uid=0 gid=0 mode=0644 time=0 content=$(location :changelog)",
+    ],
+    out = "platform-modules-vpp.runtime.tar",
+)
+
+runtime_packages(
+    name = "runtime_metadata",
+    architecture = "amd64",
+    changelog = "debian/changelog",
+    control = "debian/control",
+    control_file_helpers = [["dh_installdeb"]],
+    debian_files = {"compat": "debian/compat"},
+    module_name = "sonic-platform-modules-vpp",
+    packages = {"platform-modules-vpp": ":runtime"},
+    required_paths = {
+        "platform-modules-vpp": [
+            "lib/systemd/system/vpp-port-config.service",
+            "etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init",
+            "usr/bin/vpp_ports_setup.sh",
+            "usr/bin/vppcfg_load.py",
+        ],
+    },
+)
+
+filegroup(
+    name = "control",
+    srcs = [":runtime_metadata"],
+    output_group = "controls",
+)
+
+sonic_deb(
+    name = "deb",
+    control = ":control",
+    data = ":runtime",
+)
+
+py_test(
+    name = "deb_test",
+    srcs = ["deb_test.py"],
+    args = [
+        "$(rootpath :deb)",
+        "$(rootpath files/service/vpp-port-config.service)",
+        "$(rootpath files/etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init)",
+        "$(rootpath files/usr/bin/vpp_ports_setup.sh)",
+        "$(rootpath files/usr/bin/vppcfg_load.py)",
+    ],
+    data = [
+        "files/etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init",
+        "files/service/vpp-port-config.service",
+        "files/usr/bin/vpp_ports_setup.sh",
+        "files/usr/bin/vppcfg_load.py",
+        ":deb",
+    ],
+)
