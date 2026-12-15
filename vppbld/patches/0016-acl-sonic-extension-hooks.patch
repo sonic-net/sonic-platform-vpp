@@ -390,10 +390,10 @@ index 98ed735ef..f9f88cdcf 100644
  #endif
 diff --git a/src/plugins/acl/acl_ext.h b/src/plugins/acl/acl_ext.h
 new file mode 100644
-index 000000000..9860649a4
+index 000000000..c0bf50110
 --- /dev/null
 +++ b/src/plugins/acl/acl_ext.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,114 @@
 +/*
 + * SPDX-License-Identifier: Apache-2.0
 + *
@@ -460,7 +460,10 @@ index 000000000..9860649a4
 +		int is_l2_path, int is_ip6, u16 ctx_fields,
 +		acl_ext_pkt_t *pkt);
 +
-+  /* pkt is NULL for callers outside the ACL dataplane. Non-zero matches. */
++  /* Checks only the rule's extension qualifiers. Called before or after the
++   * upstream address/proto/port checks, so it must not assume any of them
++   * matched and must have no side effects. pkt is NULL for callers outside
++   * the ACL dataplane. Non-zero matches. */
 +  int (*match) (u32 ext_index, const fa_5tuple_t *tuple,
 +		const acl_ext_pkt_t *pkt);
 +
