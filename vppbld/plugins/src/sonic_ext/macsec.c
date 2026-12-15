@@ -737,11 +737,12 @@ sonic_ext_macsec_sa_set_xpn (u32 sw_if_index, u8 direction, u64 sci, u8 an,
   if (!sa)
     return VNET_API_ERROR_NO_SUCH_ENTRY;
 
-  clib_atomic_store_rel_n (&sa->next_xpn, xpn);
-  clib_atomic_store_rel_n (&sa->lowest_acceptable_xpn, xpn);
-  sa->highest_xpn_seen = xpn ? xpn - 1 : 0;
-  sa->replay_bitmap_lo = 0;
-  sa->replay_bitmap_hi = 0;
+  /* Ingress min-XPN is an MKA floor: do not rewind highest_seen or bitmaps. */
+  if (direction == SONIC_EXT_MACSEC_EGRESS)
+    clib_atomic_store_rel_n (&sa->next_xpn, xpn);
+  else
+    clib_atomic_store_rel_n (&sa->lowest_acceptable_xpn, xpn);
+
   sonic_ext_macsec_sa_publish_xpn (sa);
   return 0;
 }

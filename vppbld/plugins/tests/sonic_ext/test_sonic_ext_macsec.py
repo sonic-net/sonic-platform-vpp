@@ -657,6 +657,58 @@ class TestSonicExtMacsec(SonicExtMacsecBase):
         self.assertRegex(sa_out, r"in-late 1")
 
     @unittest.skipUnless(HAVE_GCM, "no AES-GCM library to build replay frames")
+    def test_replay_min_xpn_does_not_rewind_history(self):
+        """Delay Protect min-XPN below highest_seen must not re-accept a prior PN"""
+        pkt = self.data_pkt()
+        protected = macsec_protect(
+            raw(pkt), TEST_SAK, TEST_SCI, an=0, pn=10, send_sci=True
+        )
+        self.add_secy(
+            self.pg0.sw_if_index,
+            DIR_INGRESS,
+            replay_protect=1,
+            replay_window=32,
+        )
+        rx = self.send_and_expect(self.pg0, [self.wire_pkt(protected)], self.pg1)[0]
+        self.assertEqual(raw(rx)[: len(raw(pkt))], raw(pkt))
+
+        self.vapi.sonic_ext_macsec_sa_set_xpn(
+            sw_if_index=self.pg0.sw_if_index,
+            direction=DIR_INGRESS,
+            sci=TEST_SCI,
+            an=0,
+            xpn=5,
+        )
+
+        before = self.statistics.get_err_counter(
+            "/err/sonic-ext-macsec-decrypt/dropped: replay late"
+        )
+        self.send_and_assert_no_replies(self.pg0, [self.wire_pkt(protected)])
+        self.assertEqual(
+            self.statistics.get_err_counter(
+                "/err/sonic-ext-macsec-decrypt/dropped: replay late"
+            ),
+            before + 1,
+        )
+
+        below = macsec_protect(
+            raw(pkt), TEST_SAK, TEST_SCI, an=0, pn=4, send_sci=True
+        )
+        self.send_and_assert_no_replies(self.pg0, [self.wire_pkt(below)])
+        self.assertEqual(
+            self.statistics.get_err_counter(
+                "/err/sonic-ext-macsec-decrypt/dropped: replay late"
+            ),
+            before + 2,
+        )
+
+        nxt = macsec_protect(
+            raw(pkt), TEST_SAK, TEST_SCI, an=0, pn=11, send_sci=True
+        )
+        rx = self.send_and_expect(self.pg0, [self.wire_pkt(nxt)], self.pg1)[0]
+        self.assertEqual(raw(rx)[: len(raw(pkt))], raw(pkt))
+
+    @unittest.skipUnless(HAVE_GCM, "no AES-GCM library to build replay frames")
     def test_replay_duplicate_same_frame(self):
         """two copies of the same PN in one vector: one ok, one late"""
         pkt = self.data_pkt()
