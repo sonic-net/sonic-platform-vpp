@@ -62,7 +62,7 @@ PEER_RMACS = ["02:00:00:00:00:a1", "02:00:00:00:00:a2"]
 
 BOND_MODE_XOR = 3
 VXLAN_DECAP_ANY_L2 = (1 << 31) | 1
-VXLAN_L3_PROMISC_L2 = (1 << 30) | 1
+VXLAN_INPUT_NEXT_L2 = 1
 
 # VNET_API_ERROR_*
 NO_SUCH_ENTRY = -6
@@ -940,10 +940,13 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
         """An L3-promiscuous VXLAN tunnel to remote, bridged, as peer i, as a
         route next hop into an L3 VNI is"""
         tun = VppVxlanTunnel(
-            self, src=local, dst=remote, vni=VNI, decap_next_index=VXLAN_L3_PROMISC_L2
+            self, src=local, dst=remote, vni=VNI, decap_next_index=VXLAN_INPUT_NEXT_L2
         )
         tun.add_vpp_config()
         tun.admin_up()
+        self.vapi.vxlan_tunnel_set_l3_promiscuous(
+            sw_if_index=tun.sw_if_index, enable=True
+        )
         if i < len(self.peers):
             self.peers[i] = (tun, remote, rmac)
         else:
