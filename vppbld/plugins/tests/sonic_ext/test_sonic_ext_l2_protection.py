@@ -9,7 +9,8 @@ flow among the members of the frame's VRF (that of its bridge domain's BVI),
 untagged, with the inner DMAC set to the peer's router MAC and the inner SMAC
 to the VRF's local router MAC. Inactive entries pass frames through. Frames
 that came in over a member tunnel of the entry, bridged or routed, are not
-protected again by that entry: it drops them. Frames from another VTEP, or
+protected again by that entry: it drops them. Only the member tunnels of
+active entries mark what they receive. Frames from another VTEP, or
 from a member of another entry only, are protected as usual. Members are
 VXLAN tunnels that keep their exact key, so they receive from their peer only;
 a decap-any tunnel, which also receives from other VTEPs, cannot be one.
@@ -23,6 +24,7 @@ Topology:
 """
 
 import glob
+import re
 import struct
 import unittest
 from ipaddress import IPv4Network, ip_address
@@ -1009,7 +1011,7 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
             self.assertEqual(p[VXLAN].payload[Ether].dst, self.peers[1][2])
 
     def test_marked_while_any_entry_has_it(self):
-        """a tunnel stays marked while any entry has it as a member"""
+        """a tunnel stays marked while any active entry has it as a member"""
         self.bridge_tunnel(0)
         self.bond = VppBondInterface(self, mode=BOND_MODE_XOR)
         self.bond.add_vpp_config()
@@ -1019,6 +1021,63 @@ class TestSonicExtL2ProtectionPeer(SonicExtL2ProtectionBase):
             self.protect(self.bond, active=True, peers=[0])
             self.vapi.sonic_ext_l2_protection_del(sw_if_index=self.bond.sw_if_index)
             self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
+        finally:
+            self.vapi.sonic_ext_l2_protection_del(sw_if_index=self.pg1.sw_if_index)
+            self.bond.remove_vpp_config()
+
+    def test_marked_while_active(self):
+        """a member tunnel marks only while an active entry has it, and keeps
+        its peer id across switchovers"""
+        self.bridge_tunnel(0)
+        self.bond = VppBondInterface(self, mode=BOND_MODE_XOR)
+        self.bond.add_vpp_config()
+        self.bond.admin_up()
+
+        def peer_ids():
+            return re.findall(r"\(peer (\d+)\)", self.vapi.cli("show sonic-ext l2-protection"))
+
+        def delivered(marked_too):
+            marked = self.marked()
+            self.send_and_expect(self.pg0, self.peer_flows(0), self.pg1)
+            self.assertEqual(self.marked(), marked + (N_PKTS if marked_too else 0))
+
+        def dropped():
+            marked = self.marked()
+            self.send_and_assert_no_replies(self.pg0, self.peer_flows(0), remark="from a peer")
+            self.assertEqual(self.marked(), marked + N_PKTS)
+
+        try:
+            # Standby only: the peer id is taken, but nothing is marked
+            self.protect(self.pg1, active=False, peers=[0])
+            self.protect(self.bond, active=False, peers=[0])
+            ids = peer_ids()
+            self.assertEqual(len(ids), 2)
+            self.assertEqual(ids[0], ids[1])
+            delivered(marked_too=False)
+
+            # One active entry marks it
+            self.protect(self.pg1, active=True, peers=[0])
+            dropped()
+            self.assertEqual(peer_ids(), ids)
+
+            # The other active entry keeps it marked; pg1's, on standby again,
+            # passes the frames through
+            self.protect(self.bond, active=True, peers=[0])
+            self.protect(self.pg1, active=False, peers=[0])
+            delivered(marked_too=True)
+            self.protect(self.pg1, active=True, peers=[0])
+            self.protect(self.bond, active=False, peers=[0])
+            dropped()
+
+            # The last active entry goes back to standby: marking stops
+            self.protect(self.pg1, active=False, peers=[0])
+            delivered(marked_too=False)
+            self.assertEqual(peer_ids(), ids)
+
+            # Deleting an active entry stops it too
+            self.protect(self.bond, active=True, peers=[0])
+            self.vapi.sonic_ext_l2_protection_del(sw_if_index=self.bond.sw_if_index)
+            delivered(marked_too=False)
         finally:
             self.vapi.sonic_ext_l2_protection_del(sw_if_index=self.pg1.sw_if_index)
             self.bond.remove_vpp_config()

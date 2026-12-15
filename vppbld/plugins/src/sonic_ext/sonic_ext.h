@@ -473,9 +473,12 @@ typedef struct
    * Gated by the l2_protection feature toggle above. */
   sonic_ext_l2_prot_t *l2_prots;
   u32 *l2_prot_index_by_tx;
-  /* Per tunnel sw_if_index, the number of entries it is a member of; the
-   * peer-marking L2 input nodes are enabled on it while that is not 0. */
+  /* Per tunnel sw_if_index, the number of entries it is a member of. */
   u32 *l2_prot_peer_refs;
+  /* Per tunnel sw_if_index, the number of active entries it is a member of;
+   * the peer-marking L2 input nodes are enabled on it while that is not 0,
+   * as only an active entry reads the mark. */
+  u32 *l2_prot_peer_active_refs;
   /* Per member tunnel sw_if_index, its peer id: what the peer-marking nodes
    * write into the side-band. Set while l2_prot_peer_refs is not 0. */
   u16 *l2_prot_peer_ids;

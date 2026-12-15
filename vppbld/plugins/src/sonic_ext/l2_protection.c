@@ -44,12 +44,16 @@
  * that have both lost their link to a host would send its traffic back and
  * forth until the TTL runs out. Routing in between replaces the RX interface,
  * so the peer-marking nodes, first on the l2-input-ip4/ip6 arcs of every
- * member tunnel, record the tunnel's peer id in the buffer's side-band
- * (sonic_ext_vnet_buf.h) for everything the tunnel receives. Members are
- * unicast VXLAN tunnels that keep their exact key, so they receive from their
- * peer VTEP only: a tunnel that decapsulates for any source (VXLAN decap-any)
- * cannot be one. Frames from other VTEPs, from tunnels that are not members
- * of the entry, and from ports are protected as usual.
+ * member tunnel of an active entry, record the tunnel's peer id in the
+ * buffer's side-band (sonic_ext_vnet_buf.h) for everything the tunnel
+ * receives. Only an active entry reads the mark, so a tunnel that is a member
+ * of standby entries only does not run them, and costs nothing per packet.
+ * Every entry holds its members' peer ids, so turning one active takes no
+ * new id. Members are unicast VXLAN tunnels that keep their exact key, so
+ * they receive from their peer VTEP only: a tunnel that decapsulates for any
+ * source (VXLAN decap-any) cannot be one. Frames from other VTEPs, from
+ * tunnels that are not members of the entry, and from ports are protected as
+ * usual.
  *
  * Side-band slots do not follow a frame into the copies l2-flood makes of it,
  * so a flooded copy of a frame from a peer can be protected once more. The
@@ -683,14 +687,13 @@ l2_prot_vxlan_tunnel (u32 sw_if_index)
   return ti == ~0 ? 0 : pool_elt_at_index (vxm->tunnels, ti);
 }
 
-/* One more entry has this member tunnel: mark what it receives with a peer
- * id of its own */
+/* One more entry has this member tunnel: give it a peer id of its own. Any
+ * entry holds the id, active or not, so turning an entry active takes none. */
 static int
 l2_prot_peer_hold (u32 tun)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
   u32 *pt, id;
-  int rv;
 
   vec_validate (sem->l2_prot_peer_refs, tun);
   if (sem->l2_prot_peer_refs[tun] == 0)
@@ -706,26 +709,62 @@ l2_prot_peer_hold (u32 tun)
       *pt = tun;
       vec_validate (sem->l2_prot_peer_ids, tun);
       sem->l2_prot_peer_ids[tun] = id;
-      rv = l2_prot_feats_enable_disable (
-	l2_prot_peer_arcs, ARRAY_LEN (l2_prot_peer_arcs), tun, 1);
-      if (rv)
-	{
-	  pool_put (sem->l2_prot_peer_tunnels, pt);
-	  return rv;
-	}
     }
   sem->l2_prot_peer_refs[tun]++;
   return 0;
 }
 
-/* No entry has this member tunnel any more */
+/* One more active entry has this held member tunnel: mark what it receives.
+ * VPP clears an interface's L2 input feature bitmap when it leaves a bridge
+ * domain, while its feature arcs stay configured, so this also turns the arc
+ * back on in case the tunnel left and rejoined one. */
+static int
+l2_prot_peer_activate (u32 tun)
+{
+  sonic_ext_main_t *sem = &sonic_ext_main;
+  int rv;
+
+  vec_validate (sem->l2_prot_peer_active_refs, tun);
+  if (sem->l2_prot_peer_active_refs[tun] == 0)
+    {
+      rv = l2_prot_feats_enable_disable (
+	l2_prot_peer_arcs, ARRAY_LEN (l2_prot_peer_arcs), tun, 1);
+      if (rv)
+	return rv;
+    }
+  sem->l2_prot_peer_active_refs[tun]++;
+  l2input_intf_bitmap_enable (tun, L2INPUT_FEAT_INPUT_FEAT_ARC, 1);
+  return 0;
+}
+
+/* One fewer active entry has this member tunnel. A deleted tunnel is
+ * already at 0. */
+static void
+l2_prot_peer_deactivate (u32 tun)
+{
+  sonic_ext_main_t *sem = &sonic_ext_main;
+
+  if (tun >= vec_len (sem->l2_prot_peer_active_refs) ||
+      sem->l2_prot_peer_active_refs[tun] == 0)
+    return;
+  if (--sem->l2_prot_peer_active_refs[tun] == 0)
+    l2_prot_feats_enable_disable (l2_prot_peer_arcs,
+				  ARRAY_LEN (l2_prot_peer_arcs), tun, 0);
+}
+
+/* No entry has this member tunnel any more, or VPP deleted it */
 static void
 l2_prot_peer_unmark (u32 tun)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
 
-  l2_prot_feats_enable_disable (l2_prot_peer_arcs,
-				ARRAY_LEN (l2_prot_peer_arcs), tun, 0);
+  if (tun < vec_len (sem->l2_prot_peer_active_refs) &&
+      sem->l2_prot_peer_active_refs[tun])
+    {
+      l2_prot_feats_enable_disable (l2_prot_peer_arcs,
+				    ARRAY_LEN (l2_prot_peer_arcs), tun, 0);
+      sem->l2_prot_peer_active_refs[tun] = 0;
+    }
   pool_put_index (sem->l2_prot_peer_tunnels, sem->l2_prot_peer_ids[tun]);
   sem->l2_prot_peer_refs[tun] = 0;
 }
@@ -752,6 +791,15 @@ l2_prot_peer_release_members (sonic_ext_l2_prot_member_t *members)
 
   vec_foreach (m, members)
     l2_prot_peer_release (m->tunnel_sw_if_index);
+}
+
+static void
+l2_prot_peer_deactivate_members (sonic_ext_l2_prot_member_t *members)
+{
+  sonic_ext_l2_prot_member_t *m;
+
+  vec_foreach (m, members)
+    l2_prot_peer_deactivate (m->tunnel_sw_if_index);
 }
 
 /* Cover one more L2 TX interface (the protected one or a sub-interface) */
@@ -823,6 +871,8 @@ l2_prot_free (sonic_ext_l2_prot_t *p)
   while (vec_len (p->tx_sw_if_indices))
     l2_prot_tx_detach (p, vec_elt (p->tx_sw_if_indices, 0));
   vec_free (p->tx_sw_if_indices);
+  if (p->active)
+    l2_prot_peer_deactivate_members (p->members);
   l2_prot_peer_release_members (p->members);
   vec_free (p->members);
   vec_free (p->vrfs);
@@ -958,10 +1008,9 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
 					       thi->output_node_index);
     }
 
-  /* The new members are held before the old ones are released, so a tunnel
-   * in both keeps its marking and peer id. As with the output arcs above, the
-   * input arc is turned back on in case the tunnel left and rejoined a bridge
-   * domain. */
+  /* The new members are held, and activated if the entry is active, before
+   * the old ones are let go, so a tunnel in both keeps its peer id and, while
+   * the entry stays active, its marking. */
   vec_foreach_index (i, new_members)
     {
       m = vec_elt_at_index (new_members, i);
@@ -969,22 +1018,40 @@ sonic_ext_l2_protection_set (u32 sw_if_index, u8 active,
       if (rv)
 	{
 	  vec_set_len (new_members, i);
-	  l2_prot_peer_release_members (new_members);
-	  vec_free (new_members);
-	  if (is_new)
-	    l2_prot_free (p);
-	  goto done;
+	  goto unhold;
 	}
       m->peer_id = vec_elt (sem->l2_prot_peer_ids, m->tunnel_sw_if_index);
-      l2input_intf_bitmap_enable (m->tunnel_sw_if_index,
-				  L2INPUT_FEAT_INPUT_FEAT_ARC, 1);
+    }
+  if (active)
+    {
+      vec_foreach_index (i, new_members)
+	{
+	  rv = l2_prot_peer_activate (
+	    vec_elt (new_members, i).tunnel_sw_if_index);
+	  if (rv)
+	    {
+	      while (i-- > 0)
+		l2_prot_peer_deactivate (
+		  vec_elt (new_members, i).tunnel_sw_if_index);
+	      goto unhold;
+	    }
+	}
     }
 
+  if (p->active)
+    l2_prot_peer_deactivate_members (p->members);
   l2_prot_peer_release_members (p->members);
   vec_free (p->members);
   p->members = new_members;
   l2_prot_index_vrfs (p);
   p->active = active;
+  goto done;
+
+unhold:
+  l2_prot_peer_release_members (new_members);
+  vec_free (new_members);
+  if (is_new)
+    l2_prot_free (p);
 
 done:
   vlib_worker_thread_barrier_release (vm);
