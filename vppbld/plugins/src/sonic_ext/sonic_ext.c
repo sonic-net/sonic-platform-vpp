@@ -25,7 +25,7 @@
 #include <vpp/app/version.h>
 #include <vlib/unix/plugin.h>
 #include <plugins/linux-cp/lcp_interface.h>
-#include <plugins/acl/acl.h>
+#include <sonic_ext/acl_ext.h>
 
 sonic_ext_main_t sonic_ext_main;
 
@@ -960,30 +960,6 @@ sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index, u16 gre_protocol,
   return rv;
 }
 
-/*
- * Claim the ACL plugin's deferred (egress-arc) mirror clone for Everflow
- * MIRROR_EGRESS. Resolved at runtime so sonic_ext neither links against nor
- * requires the ACL plugin: if it is not loaded, the ACL side simply clones
- * immediately instead.
- */
-static void
-sonic_ext_register_acl_deferred_mirror (void)
-{
-  void (*acl_register) (acl_deferred_mirror_stamp_fn);
-
-  acl_register = vlib_get_plugin_symbol (
-    "acl_plugin.so", "acl_register_deferred_mirror_stamp");
-
-  if (acl_register == 0)
-    {
-      clib_warning ("sonic_ext: acl plugin has no deferred mirror hook; "
-		    "Everflow egress mirroring will clone on the ACL arc");
-      return;
-    }
-
-  acl_register (sonic_ext_acl_deferred_mirror_stamp);
-}
-
 static clib_error_t *
 sonic_ext_init (vlib_main_t *vm)
 {
@@ -994,6 +970,7 @@ sonic_ext_init (vlib_main_t *vm)
   };
   clib_memset (sem, 0, sizeof (*sem));
   sem->copp_neighbor_miss_entry_index = ~0;
+  sem->isolation_group_index_by_id = hash_create (0, sizeof (uword));
   lcp_itf_pair_register_vft (&sonic_ext_lcp_vft);
 
   /* Defaults only -- no arcs are touched here, so a "sonic-ext { }" stanza
@@ -1002,8 +979,6 @@ sonic_ext_init (vlib_main_t *vm)
   sem->field = default_enabled;
   foreach_sonic_ext_feature
 #undef _
-
-  sonic_ext_register_acl_deferred_mirror ();
 
   /* Keep new CoPP RPCs in their own API namespace so adding one does not
    * change the legacy sonic_ext API CRC used by an older sairedis image. */
@@ -1020,9 +995,30 @@ sonic_ext_init (vlib_main_t *vm)
       return error;
   }
 
+  /* And for the subnet decap RPCs (sets subnet_decap_msg_id_base). */
+  {
+    clib_error_t *error = sonic_ext_subnet_decap_api_hookup (vm);
+    if (error)
+      return error;
+  }
+
+  /* And for the L2 isolation group RPCs (sets isolation_msg_id_base). */
+  {
+    clib_error_t *error = sonic_ext_isolation_api_hookup (vm);
+    if (error)
+      return error;
+  }
+
   /* Register the packet-trim binary API (sets trim_msg_id_base). */
   {
     clib_error_t *error = sonic_ext_trim_api_hookup (vm);
+    if (error)
+      return error;
+  }
+
+  /* And the ACL rule extension RPCs (sets acl_msg_id_base). */
+  {
+    clib_error_t *error = sonic_ext_acl_api_hookup (vm);
     if (error)
       return error;
   }
@@ -1050,6 +1046,9 @@ static clib_error_t *
 sonic_ext_apply_config (vlib_main_t *vm)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
+
+  /* After every init function: acl_init () resets acl_main, hooks included */
+  sonic_acl_ext_init (vm);
 
   if (sem->punt_via_member)
     sonic_ext_set_punt_via_member (1);

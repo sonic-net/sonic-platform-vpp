@@ -1,0 +1,79 @@
+/*
+ * Copyright (c) 2026 SONiC-VPP contributors
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at:
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** \file
+    \brief Compatibility-isolated SONiC-VPP subnet decap API.
+
+    Kept out of sonic_ext.api and sonic_ext_tunnel.api: a client finds each
+    API by its file CRC, so a new VPP plugin stays compatible with a sairedis
+    image compiled against the existing ones during provider-first rollouts.
+*/
+
+option version = "1.0.0";
+import "vnet/interface_types.api";
+import "vnet/ip/ip_types.api";
+import "vnet/tunnel/tunnel_types.api";
+
+/** \brief Add or delete a subnet decap entry (SAI MP2MP tunnel termination).
+    An IP-in-IP packet received in table_id whose outer destination is in dst
+    and whose outer source is in src is decapsulated as if it had been
+    received on the decap-only tunnel interface sw_if_index, with the decap
+    flags (ECN copy) of that tunnel, and the inner packet is forwarded. The
+    entry enables IPv4 and IPv6 on sw_if_index, which needs no address.
+    Entries may overlap; the longest dst, then the longest src, wins. A
+    repeated add replaces the tunnel and flags of the entry. Gated by the
+    subnet-decap feature toggle. Driven by the SAIVPP layer from
+    SAI_TUNNEL_TERM_TABLE_ENTRY_TYPE_MP2MP entries.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param is_add - 1 to add or replace, 0 to delete
+    @param table_id - VRF table of the outer packet
+    @param dst - outer destination prefix
+    @param src - outer source prefix, same address family as dst
+    @param sw_if_index - decap tunnel interface the inner packet is received on
+    @param flags - tunnel decap flags
+*/
+autoreply define sonic_ext_subnet_decap_add_del
+{
+  u32 client_index;
+  u32 context;
+  bool is_add;
+  u32 table_id;
+  vl_api_prefix_t dst;
+  vl_api_prefix_t src;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_tunnel_encap_decap_flags_t flags;
+};
+
+/** \brief Dump the subnet decap entries.
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+*/
+define sonic_ext_subnet_decap_dump
+{
+  u32 client_index;
+  u32 context;
+};
+
+/** \brief A subnet decap entry, see sonic_ext_subnet_decap_add_del. */
+define sonic_ext_subnet_decap_details
+{
+  u32 context;
+  u32 table_id;
+  vl_api_prefix_t dst;
+  vl_api_prefix_t src;
+  vl_api_interface_index_t sw_if_index;
+  vl_api_tunnel_encap_decap_flags_t flags;
+};

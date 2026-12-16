@@ -49,7 +49,8 @@ format_ip6_validate_trace (u8 *s, va_list *args)
   _ (SRC_LOOPBACK, "source address is loopback")                              \
   _ (DST_UNSPECIFIED, "destination address is unspecified")                   \
   _ (DST_LOOPBACK, "destination address is loopback")                        \
-  _ (L2_MCAST_BCAST, "unicast IP with multicast~broadcast L2 destination")
+  _ (L2_MCAST_BCAST, "unicast IP with multicast~broadcast L2 destination")  \
+  _ (MTU_EXCEEDED, "packet exceeds ingress interface MTU")
 
 typedef enum
 {
@@ -96,6 +97,15 @@ ip6_validate_x1 (vlib_buffer_t *b, u16 *next)
   u32 feat_next;
 
   vnet_feature_next (&feat_next, b);
+
+  if (PREDICT_FALSE (ip_validate_exceeds_rx_mtu (
+	ip_validate_main.ip6_mtu_by_sw_if_index,
+	vnet_buffer (b)->sw_if_index[VLIB_RX],
+	clib_net_to_host_u16 (ip->payload_length) + sizeof (ip6_header_t))))
+    {
+      *next = IP6_VALIDATE_NEXT_DROP;
+      return IP6_VALIDATE_ERROR_MTU_EXCEEDED;
+    }
 
   /* Only validate unicast packets */
   /* skip multicast (ff00::/8) */

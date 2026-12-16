@@ -65,7 +65,7 @@ case "$(cat /proc/cmdline)" in
     ;;
   *SONIC_BOOT_TYPE=fast*|*fast-reboot*)
     # check that the key exists
-    SYSTEM_FAST_REBOOT=`sonic-db-cli STATE_DB hget "FAST_RESTART_ENABLE_TABLE|system" enable`
+    SYSTEM_FAST_REBOOT=`sonic-db-cli -s STATE_DB hget "FAST_RESTART_ENABLE_TABLE|system" enable`
     if [[ x"${SYSTEM_FAST_REBOOT}" == x"true" ]]; then
        FAST_REBOOT='yes'
     else
@@ -263,7 +263,7 @@ config_syncd_cavium()
     export XP_ROOT=/usr/bin/
 
     # Wait until redis-server starts
-    until [ $(sonic-db-cli PING | grep -c PONG) -gt 0 ]; do
+    until [ $(sonic-db-cli -s PING | grep -c PONG) -gt 0 ]; do
         sleep 1
     done
 }

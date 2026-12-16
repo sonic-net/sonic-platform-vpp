@@ -42,7 +42,11 @@ REASONS = (
     "SIP_UNSPECIFIED",
     "DIP_LOOPBACK",
     "UC_DIP_MC_DMAC",
+    "EXCEEDS_L3_MTU",
 )
+MTU_ERR = "packet exceeds ingress interface MTU"
+# Below the IP length of the udp4/udp6 test packets (92 / 112 bytes).
+SMALL_MTU = 80
 LINK_LOCAL_IP4 = "169.254.0.1"
 BCAST_MAC = "ff:ff:ff:ff:ff:ff"
 MCAST6_MAC = "33:33:00:00:00:01"
@@ -302,6 +306,31 @@ class TestSonicExtDropReason(SonicExtDropReasonMixin, VppTestCase):
             "UC_DIP_MC_DMAC",
             IP6_ERR % L2_MCAST_BCAST,
             self.udp6(self.pg0, MCAST6_MAC, self.pg0.remote_ip6, self.pg1.remote_ip6),
+        )
+
+    def check_mtu_counted(self, err, pkts):
+        """`pkts` exceed pg0's MTU and count as EXCEEDS_L3_MTU on pg0 only"""
+        saved = list(self.vapi.sw_interface_dump(sw_if_index=self.pg0.sw_if_index)[0].mtu)
+        self.vapi.sw_interface_set_mtu(
+            sw_if_index=self.pg0.sw_if_index, mtu=[SMALL_MTU, SMALL_MTU, SMALL_MTU, 0]
+        )
+        try:
+            self.check_counted("EXCEEDS_L3_MTU", err, pkts)
+        finally:
+            self.vapi.sw_interface_set_mtu(sw_if_index=self.pg0.sw_if_index, mtu=saved)
+
+    def test_exceeds_l3_mtu(self):
+        """IPv4 longer than the RX interface MTU counts as EXCEEDS_L3_MTU"""
+        self.check_mtu_counted(
+            IP4_ERR % MTU_ERR,
+            self.udp4(self.pg0, self.pg0.local_mac, self.pg0.remote_ip4, self.pg1.remote_ip4),
+        )
+
+    def test_exceeds_l3_mtu_ip6(self):
+        """IPv6 longer than the RX interface MTU counts as EXCEEDS_L3_MTU"""
+        self.check_mtu_counted(
+            IP6_ERR % MTU_ERR,
+            self.udp6(self.pg0, self.pg0.local_mac, self.pg0.remote_ip6, self.pg1.remote_ip6),
         )
 
     def test_unmapped_drop_not_counted(self):

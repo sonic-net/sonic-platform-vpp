@@ -11,6 +11,8 @@ import unittest
 from framework import VppTestCase
 from asfframework import VppTestRunner
 from vpp_sub_interface import VppDot1QSubint
+from vpp_bvi_interface import VppBviInterface
+from vpp_l2 import VppBridgeDomain, VppBridgeDomainPort, L2_PORT_TYPE
 
 from scapy.layers.l2 import Ether, Dot1Q
 from scapy.layers.inet import IP, UDP
@@ -639,6 +641,147 @@ class TestIpValidateLinkLocalDropOff(TestIpValidate):
         self.send_and_assert_passed_validate(pkt, "ip4-validate")
 
         self.assertEqual(self.statistics.get_err_counter(counter), before)
+
+
+class TestIpValidateIngressMtu(VppTestCase):
+    """Ingress MTU check (SAI router interface MTU)
+
+    SAI IngressMtuTest sets the RIF MTU to 200 and expects a routed packet
+    with IP length 201 to be dropped on ingress. VPP only checks MTU on
+    egress, so ip4-validate / ip6-validate compare the IP length with the
+    MTU of the RX interface."""
+
+    extra_vpp_plugin_config = [
+        "plugin",
+        "ip_validate_plugin.so",
+        "{",
+        "enable",
+        "}",
+    ]
+
+    MTU = 200
+    MTU_ERR4 = "/err/ip4-validate/packet exceeds ingress interface MTU"
+    MTU_ERR6 = "/err/ip6-validate/packet exceeds ingress interface MTU"
+
+    @classmethod
+    def setUpClass(cls):
+        super(TestIpValidateIngressMtu, cls).setUpClass()
+        try:
+            cls.create_pg_interfaces(range(3))
+            for pg in cls.pg_interfaces[:2]:
+                pg.admin_up()
+                pg.config_ip4()
+                pg.config_ip6()
+                pg.resolve_arp()
+                pg.resolve_ndp()
+            cls.pg2.admin_up()
+        except Exception:
+            cls.tearDownClass()
+            raise
+
+    def setUp(self):
+        super(TestIpValidateIngressMtu, self).setUp()
+        self.saved_mtu = {}
+
+    def tearDown(self):
+        for sw_if_index, mtu in self.saved_mtu.items():
+            self.vapi.sw_interface_set_mtu(sw_if_index=sw_if_index, mtu=mtu)
+        super(TestIpValidateIngressMtu, self).tearDown()
+
+    def set_ip_mtu(self, sw_if_index, mtu):
+        """Program L3/IP4/IP6 MTU, as saivpp does for a RIF."""
+        if sw_if_index not in self.saved_mtu:
+            dump = self.vapi.sw_interface_dump(sw_if_index=sw_if_index)
+            self.saved_mtu[sw_if_index] = list(dump[0].mtu)
+        self.vapi.sw_interface_set_mtu(
+            sw_if_index=sw_if_index, mtu=[mtu, mtu, mtu, 0]
+        )
+
+    def v4_pkt(self, ip_len, src=None, dmac=None):
+        return (
+            Ether(src=self.pg0.remote_mac, dst=dmac or self.pg0.local_mac)
+            / IP(src=src or self.pg0.remote_ip4, dst=self.pg1.remote_ip4)
+            / UDP(sport=10000, dport=20000)
+            / Raw(b"\xa5" * (ip_len - 28))
+        )
+
+    def v6_pkt(self, ip_len, src=None, dmac=None):
+        return (
+            Ether(src=self.pg0.remote_mac, dst=dmac or self.pg0.local_mac)
+            / IPv6(src=src or self.pg0.remote_ip6, dst=self.pg1.remote_ip6)
+            / UDP(sport=10000, dport=20000)
+            / Raw(b"\xa5" * (ip_len - 48))
+        )
+
+    def assert_mtu_drop(self, src_pg, pkt, counter):
+        before = self.statistics.get_err_counter(counter)
+        self.send_and_assert_no_replies(src_pg, [pkt])
+        self.assertEqual(self.statistics.get_err_counter(counter), before + 1)
+
+    def test_port_v4(self):
+        """IPv4: length == RX MTU is forwarded, length > RX MTU is dropped"""
+        self.set_ip_mtu(self.pg0.sw_if_index, self.MTU)
+        self.send_and_expect(self.pg0, [self.v4_pkt(self.MTU)], self.pg1)
+        self.assert_mtu_drop(self.pg0, self.v4_pkt(self.MTU + 1), self.MTU_ERR4)
+
+    def test_port_v6(self):
+        """IPv6: length == RX MTU is forwarded, length > RX MTU is dropped"""
+        self.set_ip_mtu(self.pg0.sw_if_index, self.MTU)
+        self.send_and_expect(self.pg0, [self.v6_pkt(self.MTU)], self.pg1)
+        self.assert_mtu_drop(self.pg0, self.v6_pkt(self.MTU + 1), self.MTU_ERR6)
+
+    def test_mtu_raised(self):
+        """Raising the RX MTU again forwards the previously dropped size"""
+        self.set_ip_mtu(self.pg0.sw_if_index, self.MTU)
+        self.assert_mtu_drop(self.pg0, self.v4_pkt(self.MTU + 1), self.MTU_ERR4)
+        self.set_ip_mtu(self.pg0.sw_if_index, 9000)
+        self.send_and_expect(self.pg0, [self.v4_pkt(self.MTU + 1)], self.pg1)
+
+    def check_bvi(self, prefix, make_pkt, counter):
+        """Bridge pg2 to a VLAN RIF (BVI) with `prefix` and the test MTU:
+        IP length == MTU is routed to pg1, MTU + 1 is dropped."""
+        bvi = VppBviInterface(self)
+        bvi.admin_up()
+        bd = VppBridgeDomain(self, 10, arp_term=0).add_vpp_config()
+        ports = [
+            VppBridgeDomainPort(self, bd, self.pg2).add_vpp_config(),
+            VppBridgeDomainPort(
+                self, bd, bvi, port_type=L2_PORT_TYPE.BVI
+            ).add_vpp_config(),
+        ]
+        self.vapi.sw_interface_add_del_address(
+            sw_if_index=bvi.sw_if_index, prefix=prefix
+        )
+        try:
+            self.set_ip_mtu(bvi.sw_if_index, self.MTU)
+            self.send_and_expect(
+                self.pg2, [make_pkt(self.MTU, bvi.local_mac)], self.pg1
+            )
+            self.assert_mtu_drop(
+                self.pg2, make_pkt(self.MTU + 1, bvi.local_mac), counter
+            )
+        finally:
+            self.saved_mtu.pop(bvi.sw_if_index, None)
+            for port in reversed(ports):
+                port.remove_vpp_config()
+            bd.remove_vpp_config()
+            bvi.remove_vpp_config()
+
+    def test_bvi_v4(self):
+        """IPv4: oversized packet bridged to a VLAN RIF (BVI) is dropped"""
+        self.check_bvi(
+            "10.10.10.1/24",
+            lambda ip_len, dmac: self.v4_pkt(ip_len, src="10.10.10.2", dmac=dmac),
+            self.MTU_ERR4,
+        )
+
+    def test_bvi_v6(self):
+        """IPv6: oversized packet bridged to a VLAN RIF (BVI) is dropped"""
+        self.check_bvi(
+            "2001:db8:10::1/64",
+            lambda ip_len, dmac: self.v6_pkt(ip_len, src="2001:db8:10::2", dmac=dmac),
+            self.MTU_ERR6,
+        )
 
 
 if __name__ == "__main__":

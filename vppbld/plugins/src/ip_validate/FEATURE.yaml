@@ -28,6 +28,9 @@ features:
     - Drops packets with destination "::1" (loopback)
   - IPv6 L2 filtering:
     - Drops unicast IP packets with multicast/broadcast Ethernet destination
+  - Ingress MTU (SAI router interface MTU):
+    - Drops IPv4/IPv6 packets longer than the IP MTU of the interface they
+      arrived on. VPP otherwise checks MTU only on egress.
   - Dropped packets carry their drop reason in b->error, so the drop node
     counts them under ip4-validate/ip6-validate in show errors, and
     sonic-ext drop-reason-stats can attribute them to a SAI drop reason.

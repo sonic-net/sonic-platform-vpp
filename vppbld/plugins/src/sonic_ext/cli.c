@@ -14,10 +14,12 @@
  */
 #include <sonic_ext/sonic_ext.h>
 #include <sonic_ext/pbh.h>
+#include <sonic_ext/subnet_decap.h>
 
 #include <vlib/vlib.h>
 #include <vppinfra/format.h>
 #include <vnet/ip/format.h>
+#include <vnet/ip/ip_types.h>
 
 static clib_error_t *
 sonic_ext_punt_via_member_command_fn (vlib_main_t *vm,
@@ -493,6 +495,97 @@ VLIB_CLI_COMMAND (show_sonic_ext_mirror_encap_command, static) = {
   .path = "show sonic-ext mirror-encap",
   .short_help = "show sonic-ext mirror-encap",
   .function = show_sonic_ext_mirror_encap_command_fn,
+};
+
+static clib_error_t *
+sonic_ext_subnet_decap_command_fn (vlib_main_t *vm, unformat_input_t *input,
+				   vlib_cli_command_t *cmd)
+{
+  vnet_main_t *vnm = vnet_get_main ();
+  tunnel_encap_decap_flags_t flags = TUNNEL_ENCAP_DECAP_FLAG_NONE;
+  ip_prefix_t dst_ip, src_ip;
+  fib_prefix_t dst, src;
+  u32 table_id = 0, sw_if_index = ~0;
+  int is_add = 1, have_dst = 0, have_src = 0, rv;
+
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "add"))
+	is_add = 1;
+      else if (unformat (input, "del"))
+	is_add = 0;
+      else if (unformat (input, "table %u", &table_id))
+	;
+      else if (unformat (input, "dst %U", unformat_ip_prefix, &dst_ip))
+	have_dst = 1;
+      else if (unformat (input, "src %U", unformat_ip_prefix, &src_ip))
+	have_src = 1;
+      else if (unformat (input, "via %U", unformat_vnet_sw_interface, vnm,
+			 &sw_if_index))
+	;
+      else if (unformat (input, "%U", unformat_tunnel_encap_decap_flags,
+			 &flags))
+	;
+      else
+	return clib_error_return (0, "unknown input `%U'",
+				  format_unformat_error, input);
+    }
+
+  if (!have_dst || !have_src)
+    return clib_error_return (0, "dst and src prefixes required");
+  if (is_add && sw_if_index == ~0)
+    return clib_error_return (0, "decap tunnel interface (via) required");
+
+  ip_prefix_to_fib_prefix (&dst_ip, &dst);
+  ip_prefix_to_fib_prefix (&src_ip, &src);
+  rv = sonic_ext_subnet_decap_add_del (table_id, &dst, &src, sw_if_index,
+				       flags, is_add);
+  if (rv)
+    return clib_error_return (0, "subnet decap %s failed: %d",
+			      is_add ? "add" : "del", rv);
+  return 0;
+}
+
+VLIB_CLI_COMMAND (sonic_ext_subnet_decap_command, static) = {
+  .path = "sonic-ext subnet-decap",
+  .short_help = "sonic-ext subnet-decap [add|del] [table <id>] "
+		"dst <prefix> src <prefix> [via <tunnel-interface>] "
+		"[decap-copy-ecn]",
+  .function = sonic_ext_subnet_decap_command_fn,
+};
+
+static clib_error_t *
+show_sonic_ext_subnet_decap_command_fn (vlib_main_t *vm,
+					unformat_input_t *input,
+					vlib_cli_command_t *cmd)
+{
+  sonic_ext_subnet_decap_main_t *sdm = &sonic_ext_subnet_decap_main;
+  vnet_main_t *vnm = vnet_get_main ();
+  sonic_ext_subnet_decap_entry_t *e;
+  fib_protocol_t fproto;
+
+  vlib_cli_output (vm, "sonic-ext subnet-decap: %s, nodes %s",
+		   sonic_ext_main.subnet_decap ? "on" : "off",
+		   sdm->arc_enabled ? "enabled" : "disabled");
+  for (fproto = FIB_PROTOCOL_IP4; fproto < FIB_PROTOCOL_IP_MAX; fproto++)
+    {
+      ip46_type_t type = fib_proto_to_ip46 (fproto);
+
+      vec_foreach (e, sdm->entries[fproto])
+	vlib_cli_output (vm, "  table %u dst %U/%u src %U/%u via %U flags %U",
+			 e->table_id, format_ip46_address, &e->dst, type,
+			 e->dst_len, format_ip46_address, &e->src, type,
+			 e->src_len, format_vnet_sw_if_index_name, vnm,
+			 e->sw_if_index, format_tunnel_encap_decap_flags,
+			 e->flags);
+    }
+  return 0;
+}
+
+VLIB_CLI_COMMAND (show_sonic_ext_subnet_decap_command, static) = {
+  .path = "show sonic-ext subnet-decap",
+  .short_help = "show sonic-ext subnet-decap",
+  .function = show_sonic_ext_subnet_decap_command_fn,
 };
 
 static clib_error_t *

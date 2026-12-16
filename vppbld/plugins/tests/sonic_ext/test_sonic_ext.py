@@ -55,6 +55,7 @@ class SonicExtAllFeaturesBase(VppTestCase):
         "copp": "vpp",
         "trim": "vpp",
         "drop-reason-stats": "vpp",
+        "acl-ext": "vpp",
         "ip2me": "saivpp",
         "l2-trap-fixup": "saivpp",
         "l2-trap-learn": "saivpp",
@@ -63,6 +64,8 @@ class SonicExtAllFeaturesBase(VppTestCase):
         "iface-loopback": "saivpp",
         "macsec": "saivpp",
         "tunnel-encap-ttl": "saivpp",
+        "subnet-decap": "saivpp",
+        "isolation-group": "saivpp",
     }
 
     def show_features(self):

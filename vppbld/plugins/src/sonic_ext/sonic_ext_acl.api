@@ -1,0 +1,121 @@
+/*
+ * Copyright (c) 2026 SONiC-VPP contributors
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at:
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/** \file
+    \brief SONiC ACL rule extensions.
+
+    sonic_acl_add_replace creates or replaces an ACL like upstream
+    acl_add_replace, with an optional SONiC extension per rule: ingress-port
+    and outer-VLAN qualifiers, and the Everflow mirror action. The rules are
+    stored by the ACL plugin through its rule extension hooks, so binding
+    (acl_interface_set_acl_list), deletion (acl_del) and acl_dump stay
+    upstream.
+*/
+
+option version = "1.0.0";
+
+import "vnet/interface_types.api";
+import "plugins/acl/acl_types.api";
+
+enumflag sonic_acl_ext_flags : u32
+{
+  /* match only packets received on in_sw_if_index, or on a bridged
+     sub-interface of it; ingress bindings only */
+  SONIC_ACL_EXT_IN_PORT = 0x1,
+  /* match the effective outer VLAN ID under outer_vlan_id_mask (12 bits);
+     a zero mask matches any VLAN, as if the flag were clear */
+  SONIC_ACL_EXT_OUTER_VLAN = 0x2,
+  /* clone matching packets to mirror_sw_if_index; is_permit must be 1 */
+  SONIC_ACL_EXT_MIRROR = 0x4,
+};
+
+enumflag sonic_acl_mirror_flags : u32
+{
+  /* take the clone on interface-output (post-rewrite wire form) through
+     sonic-ext-egress-mirror; ingress bindings only */
+  SONIC_ACL_MIRROR_F_DEFERRED = 0x1,
+};
+
+/** \brief SONiC extension of one ACL rule
+    @param flags - which of the fields below are valid
+    @param in_sw_if_index - SONIC_ACL_EXT_IN_PORT ingress interface
+    @param outer_vlan_id - SONIC_ACL_EXT_OUTER_VLAN VLAN ID
+    @param outer_vlan_id_mask - SONIC_ACL_EXT_OUTER_VLAN VLAN ID mask
+    @param mirror_sw_if_index - SONIC_ACL_EXT_MIRROR destination
+    @param mirror_flags - SONIC_ACL_EXT_MIRROR flags
+*/
+typedef sonic_acl_ext
+{
+  vl_api_sonic_acl_ext_flags_t flags;
+  vl_api_interface_index_t in_sw_if_index;
+  u16 outer_vlan_id;
+  u16 outer_vlan_id_mask;
+  vl_api_interface_index_t mirror_sw_if_index;
+  vl_api_sonic_acl_mirror_flags_t mirror_flags;
+};
+
+typedef sonic_acl_rule
+{
+  vl_api_acl_rule_t rule;
+  vl_api_sonic_acl_ext_t ext;
+};
+
+/** \brief Create or replace an ACL with per-rule SONiC extensions
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param acl_index - ACL to replace, ~0 to create one
+    @param tag - free-form ACL tag
+    @param count - number of rules
+    @param r - the rules
+    A replace that would make a bound ACL invalid for any of its bindings is
+    rejected and leaves the old rules in place.
+*/
+define sonic_acl_add_replace
+{
+  u32 client_index;
+  u32 context;
+  u32 acl_index;
+  string tag[64];
+  u32 count;
+  vl_api_sonic_acl_rule_t r[count];
+};
+
+define sonic_acl_add_replace_reply
+{
+  u32 context;
+  u32 acl_index;
+  i32 retval;
+};
+
+/** \brief Dump ACLs with their SONiC extensions
+    @param client_index - opaque cookie to identify the sender
+    @param context - sender context, to match reply w/ request
+    @param acl_index - ACL to dump, ~0 for all
+*/
+define sonic_acl_dump
+{
+  u32 client_index;
+  u32 context;
+  u32 acl_index;
+};
+
+define sonic_acl_details
+{
+  u32 context;
+  u32 acl_index;
+  string tag[64];
+  u32 count;
+  vl_api_sonic_acl_rule_t r[count];
+};
