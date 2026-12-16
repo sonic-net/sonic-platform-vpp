@@ -41,7 +41,8 @@
 0016-acl-sonic-extension-hooks.patch
 # 17. VXLAN VNET source-independent ("decap-any") decap: match local dst+vni
 #     ignoring outer src (RIOT / secondary-VTEP VNET decap), l2_bvi helper,
-#     and IPv4/IPv6 source-independent decap API tests
+#     a runtime L3-promiscuous API that relaxes the BVI dst-MAC check on a
+#     tunnel without the source-independent key, and IPv4/IPv6 decap tests
 0017-sonic-vxlan-vnet-source-independent-decap.patch
 # 20. adj: honour ethernet-output features on L2 (VNET_LINK_ETHERNET)
 #     adjacencies. adj_l2_rewrite_inline() already dispatches the
