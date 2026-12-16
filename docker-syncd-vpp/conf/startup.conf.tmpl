@@ -278,6 +278,11 @@ plugins {
 ## installing the ACL hook or the classify sessions.  "show interface features"
 ## does NOT reflect them the way it does for the VPP-wired features above.
 ##
+## l2-protection: bridge-port protection (sonic_ext_l2_protection_set).  Off
+## makes VPP refuse protection entries, and saivpp then advertises no
+## bridge-port next-hop-group capability, so bridge-port protection is not
+## programmed.
+##
 ## Generated at runtime by vpp_init.sh from $SONIC_EXT_CONFIG, which is given as
 ## comma-separated key=value pairs -- SONIC_EXT_CONFIG=host-xc=off -- and which
 ## a platform sets in /etc/sonic/vpp/syncd_vpp_env.
@@ -292,6 +297,7 @@ plugins {
     # l2-trap-fixup off
     # l2-trap-learn off
     # l2-vlan-filter off
+    # l2-protection off
 # }
 
 ## ip_validate plugin feature selection.  Every check defaults to on, so a

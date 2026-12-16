@@ -13,6 +13,7 @@ features:
   - tunnel-encap-ttl: set a fixed, undecremented outer TTL / hop limit on the packets an L3 tunnel encapsulates (SAI pipe TTL model)
   - subnet-decap: decapsulate IP-in-IP packets whose outer destination and source fall in prefixes, on a decap-only tunnel (SAI MP2MP tunnel terms)
   - isolation-group: SAI isolation groups; a frame received on an interface bound to a group is not bridged out of the group's members (MC-LAG peer-link isolation)
+  - l2-protection: while a bond's protection is active, send the IP frames bridged out of it over a flow-hashed tunnel to a peer in the frame's VRF, rewriting the inner MACs (SAI bridge-port protection, software mode)
 description: "VPP extensions for SONiC features"
 state: experimental
 properties: [API, CLI]

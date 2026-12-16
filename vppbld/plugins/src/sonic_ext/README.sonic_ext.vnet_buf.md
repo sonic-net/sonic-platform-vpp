@@ -28,9 +28,10 @@ Do **not** use it for:
   nothing runs a destructor when the slot is scrubbed.
 
 Cost: one struct per buffer *position* in every buffer pool, allocated while any
-feature holds a reference. The struct is 8 bytes today, so widening it is linear
-in the total buffer count — treat the spare bytes as a shared budget. A feature
-whose state fits in a few bits costs no bytes at all (§2).
+feature holds a reference. The struct is 8 bytes today, with no spare bytes
+since l2-protection's `u16 protection_peer`, so the next payload field grows it,
+linearly in the total buffer count. A feature whose state fits in a few bits
+costs no bytes at all (§2).
 
 ## 2. Adding feature state
 
@@ -382,7 +383,9 @@ within one packet, when the same state must not be read twice.
   reads zero. Because DPDK recycled buffer won't be used for clones, there won't
   be stale `sonic_ext_vnet_buf_t` in clones. If state must survive duplication, 
   `flags_set` it again (and re-write any payload) explicitly at the duplication 
-  site; VPP offers no clone hook.
+  site; VPP offers no clone hook. Where the duplication site is not yours, the
+  copies lose the state: l2-flood's copies of a frame lose l2-protection's peer
+  mark, which `l2_protection.c` documents as an accepted limit.
 - **`vlib_buffer_copy()` does not copy `current_config_index`.** Unrelated to the
   side-band, but it bites the same code: if you swap a copy in mid-arc, carry the
   feature cursor across by hand.
