@@ -24,6 +24,7 @@
 #include <vnet/l2/l2_input.h>
 #include <vnet/l2/l2_bvi.h>
 #include <plugins/linux-cp/lcp_interface.h>
+#include <sonic_ext/acl_ext.h>
 
 #define SONIC_EXT_PLUGIN_BUILD_VER "1.0"
 
@@ -117,9 +118,9 @@ sonic_ext_ip6_locate_transport (const ip6_header_t *ip6, u32 available,
 
 /* --- Deferred egress mirror (Everflow MIRROR_EGRESS) extension ----------- *
  * mirror_sw_if_index carries the ERSPAN/GRE tunnel the deferred clone is
- * sent to; the ACL dataplane node stamps it into the cookie, flagged by
+ * sent to; the ACL mirror action stamps it into the cookie, flagged by
  * SONIC_EXT_BUFFER_F_MIRROR_PENDING rather than the magic, when a matched
- * rule has ACL_MIRROR_F_DEFERRED set. */
+ * ingress rule has SONIC_ACL_MIRROR_DEFERRED set. */
 #define SONIC_EXT_INVALID_SW_IF_INDEX ~0U
 #define SONIC_EXT_INVALID_VLAN_TAG ~0U
 /* Buffer flag: a deferred egress-mirror clone is pending on this packet. */
@@ -305,7 +306,8 @@ typedef enum
   _ (DROP_REASON_STATS, drop_reason_stats, "drop-reason-stats", 1, VPP)       \
   _ (TUNNEL_ENCAP_TTL, tunnel_encap_ttl, "tunnel-encap-ttl", 1, SAIVPP)       \
   _ (SUBNET_DECAP, subnet_decap, "subnet-decap", 1, SAIVPP)                   \
-  _ (ISOLATION_GROUP, isolation_group, "isolation-group", 1, SAIVPP)
+  _ (ISOLATION_GROUP, isolation_group, "isolation-group", 1, SAIVPP)          \
+  _ (ACL_EXT, acl_ext, "acl-ext", 1, VPP)
 
 /* Router-interface loopback (hairpin) packet action values, carried in the
  * sonic_ext_iface_loopback_set_action API and stored per sw_if_index. */
@@ -474,6 +476,11 @@ typedef struct
   u16 subnet_decap_msg_id_base; /* sonic_ext_subnet_decap API base id */
   u16 isolation_msg_id_base; /* sonic_ext_isolation binary API base id */
   u16 trim_msg_id_base;   /* binary API base id (setup_message_id_table) */
+  u16 acl_msg_id_base;	  /* sonic_ext_acl binary API base id */
+
+  /* ---- ACL rule extensions (acl_ext.c) ---- */
+  sonic_acl_ext_entry_t *acl_exts; /* pool, one entry per extended rule */
+  sonic_acl_ext_plugin_t acl_plugin;
   u8 trim_configured;     /* any global trim policy pushed yet */
 
   /* Global trim policy (SAI SWITCH_ATTR_PACKET_TRIM_*). */
@@ -796,9 +803,9 @@ int sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index,
 						 u16 gre_protocol, u8 ttl,
 						 int enable);
 
-/* Registered with the ACL plugin as its deferred mirror stamper: records the
- * mirror destination in the sonic_ext cookie for the late interface-output
- * clone.  Always accepts, so returns 1. */
+/* Deferred mirror of an ingress ACL mirror rule (acl_ext.c action ()):
+ * records the mirror destination in the sonic_ext cookie for the late
+ * interface-output clone.  Always accepts, so returns 1. */
 int sonic_ext_acl_deferred_mirror_stamp (vlib_buffer_t *b, u32 rx_sw_if_index,
 					 u32 mirror_sw_if_index);
 

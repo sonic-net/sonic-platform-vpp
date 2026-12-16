@@ -55,6 +55,7 @@ class SonicExtAllFeaturesBase(VppTestCase):
         "copp": "vpp",
         "trim": "vpp",
         "drop-reason-stats": "vpp",
+        "acl-ext": "vpp",
         "ip2me": "saivpp",
         "l2-trap-fixup": "saivpp",
         "l2-trap-learn": "saivpp",
