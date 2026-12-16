@@ -33,7 +33,8 @@ with debs[0].open("rb") as stream:
 assert members["debian-binary"] == b"2.0\n"
 
 with tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["control.tar.gz"]))) as archive:
-    controls = {m.name.removeprefix("./"): archive.extractfile(m).read() for m in archive if m.isfile()}
+    control_members = {m.name.removeprefix("./"): m for m in archive if m.isfile()}
+    controls = {name: archive.extractfile(m).read() for name, m in control_members.items()}
 
 fields = Parser().parsestr(controls["control"].decode())
 assert fields["Package"] == "platform-modules-vpp", fields["Package"]
@@ -41,6 +42,28 @@ assert fields["Version"] == "1.0.0", fields["Version"]
 assert fields["Architecture"] == "amd64", fields["Architecture"]
 assert fields["Section"] == "main", fields["Section"]
 assert fields["Priority"] == "extra", fields["Priority"]
+
+assert controls["conffiles"].decode().splitlines() == [
+    "/etc/config-setup/factory-default-hooks.d/10-01-vpp-cfg-init",
+], controls["conffiles"].decode()
+assert control_members["conffiles"].mode == 0o644, oct(control_members["conffiles"].mode)
+
+for script in ("postinst", "prerm", "postrm"):
+    assert script in controls, f"Missing {script} maintainer script in control.tar.gz"
+    assert control_members[script].mode == 0o755, (
+        f"{script}: expected mode 0o755, got {oct(control_members[script].mode)}"
+    )
+
+postinst = controls["postinst"].decode()
+assert "deb-systemd-helper enable 'vpp-port-config.service'" in postinst, postinst
+assert "deb-systemd-invoke $_dh_action 'vpp-port-config.service'" in postinst, postinst
+
+prerm = controls["prerm"].decode()
+assert "deb-systemd-invoke stop 'vpp-port-config.service'" in prerm, prerm
+
+postrm = controls["postrm"].decode()
+assert "systemctl --system daemon-reload" in postrm, postrm
+assert "deb-systemd-helper purge 'vpp-port-config.service'" in postrm, postrm
 
 with tarfile.open(fileobj=io.BytesIO(gzip.decompress(members["data.tar.gz"]))) as archive:
     files = {m.name.removeprefix("./"): (m, archive.extractfile(m).read()) for m in archive if m.isfile()}

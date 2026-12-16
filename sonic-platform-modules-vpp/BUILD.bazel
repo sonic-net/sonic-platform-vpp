@@ -1,6 +1,7 @@
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@sonic_build_infra//deb:sonic_deb.bzl", "sonic_deb")
 load("@sonic_build_infra//oci:runtime_packages.bzl", "runtime_packages")
+load("@sonic_build_infra//oci:source_controls.bzl", "source_package_controls")
 load("@tar.bzl//tar:tar.bzl", "tar")
 
 package(default_visibility = ["//visibility:public"])
@@ -37,7 +38,12 @@ runtime_packages(
     architecture = "amd64",
     changelog = "debian/changelog",
     control = "debian/control",
-    control_file_helpers = [["dh_installdeb"]],
+    control_file_helpers = [
+        ["dh_systemd_enable"],
+        ["dh_installinit"],
+        ["dh_systemd_start"],
+        ["dh_installdeb"],
+    ],
     debian_files = {"compat": "debian/compat"},
     module_name = "sonic-platform-modules-vpp",
     packages = {"platform-modules-vpp": ":runtime"},
@@ -57,9 +63,38 @@ filegroup(
     output_group = "controls",
 )
 
+source_package_controls(
+    name = "source_controls",
+    metadata = ":runtime_metadata",
+    package = "platform-modules-vpp",
+)
+
+genrule(
+    name = "generated_control_files",
+    srcs = [":source_controls"],
+    outs = [
+        "generated_conffiles",
+        "generated_postinst",
+        "generated_postrm",
+        "generated_prerm",
+    ],
+    cmd = """
+        tar -xOf $(location :source_controls) conffiles > $(location generated_conffiles)
+        tar -xOf $(location :source_controls) postinst > $(location generated_postinst)
+        tar -xOf $(location :source_controls) postrm > $(location generated_postrm)
+        tar -xOf $(location :source_controls) prerm > $(location generated_prerm)
+    """,
+)
+
 sonic_deb(
     name = "deb",
     control = ":control",
+    control_files = {
+        "conffiles": ":generated_conffiles",
+        "postinst": ":generated_postinst",
+        "postrm": ":generated_postrm",
+        "prerm": ":generated_prerm",
+    },
     data = ":runtime",
 )
 
