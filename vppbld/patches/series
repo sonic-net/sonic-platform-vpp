@@ -123,3 +123,5 @@
 0028-sflow-switch-wide-drop-monitoring-for-sonic.patch
 # Publish the front-panel TAP after its cold-start MTU and admin state are set.
 0029-linux-cp-publish-initially-down-taps-after-setup.patch
+# 30. Let sonic_ext constrain the VXLAN outer UDP source port to a configured range.
+0030-vxlan-udp-source-port-range.patch

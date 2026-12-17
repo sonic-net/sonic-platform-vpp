@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+option version = "1.0.0";
+
+/** \brief Set the switch-wide VXLAN encapsulation UDP source-port range.
+    The low mask_bits bits are taken from the flow hash and the high bits
+    from base. Disabling the range restores the VPP source-port hash.
+    @param client_index - opaque cookie identifying the sender
+    @param context - sender context to match the reply
+    @param enable - apply the configured range
+    @param base - UDP source port base
+    @param mask_bits - number of low bits reserved for the hash (0 to 16)
+*/
+autoreply define sonic_ext_vxlan_udp_src_port_range_set
+{
+  u32 client_index;
+  u32 context;
+  bool enable;
+  u16 base;
+  u8 mask_bits;
+};
