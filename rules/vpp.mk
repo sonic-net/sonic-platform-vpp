@@ -62,6 +62,12 @@ $(eval $(call add_derived_package,$(VPPINFRA),$(VPP_DEV)))
 VPPDBG = vpp-dbg_$(VPP_VERSION_SONIC)_$(CONFIGURED_ARCH).deb
 $(eval $(call add_derived_package,$(VPPINFRA),$(VPPDBG)))
 
+# Local VPP builds emit these companions too; keep downloads and cache restores complete.
+VPP_EXTRA_DEBS = $(addsuffix _$(VPP_VERSION_SONIC)_$(CONFIGURED_ARCH).deb, \
+	python3-vpp-api vpp-crypto-engines vpp-drivers)
+$(foreach package,$(VPP_EXTRA_DEBS),$(eval $(call add_extra_package,$(VPPINFRA),$(package))))
+export VPP_EXTRA_DEBS
+
 # Add VPP build/runtime dependencies to sairedis packages
 ifeq ($(BLDENV),trixie)
 $(LIBSAIREDIS)_DEPENDS += $(VPP_MAIN) $(VPP_PLUGIN_CORE) $(VPP_PLUGIN_DPDK) \
