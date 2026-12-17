@@ -64,8 +64,45 @@ index 89422fda5..0ea20fa06 100644
  
        *cache = key6;
      }
+diff --git a/src/plugins/vxlan/vxlan.api b/src/plugins/vxlan/vxlan.api
+index 9c617ff22..151ae56da 100644
+--- a/src/plugins/vxlan/vxlan.api
++++ b/src/plugins/vxlan/vxlan.api
+@@ -13,7 +13,7 @@
+  * limitations under the License.
+  */
+ 
+-option version = "2.1.0";
++option version = "2.2.0";
+ 
+ import "vnet/interface_types.api";
+ import "vnet/ip/ip_types.api";
+@@ -193,6 +193,23 @@ autoreply define sw_interface_set_vxlan_bypass
+   bool enable [default=true];
+ };
+ 
++/** \brief Set or clear L3-promiscuous receive on a VXLAN tunnel: the BVI
++    routes what the tunnel decapsulates whatever the inner destination MAC.
++    The tunnel keeps its exact key. A decap-any tunnel is always
++    L3-promiscuous, so it can't be cleared there.
++    @param client_index - opaque cookie to identify the sender
++    @param context - sender context, to match reply w/ request
++    @param sw_if_index - the VXLAN tunnel
++    @param enable - set if true, else clear
++*/
++autoreply define vxlan_tunnel_set_l3_promiscuous
++{
++  u32 client_index;
++  u32 context;
++  vl_api_interface_index_t sw_if_index;
++  bool enable [default=true];
++};
++
+ /** \brief Offload vxlan rx request
+     @param client_index - opaque cookie to identify the sender
+     @param context - sender context, to match reply w/ request
 diff --git a/src/plugins/vxlan/vxlan.c b/src/plugins/vxlan/vxlan.c
-index 191ac8018..a10dcdabc 100644
+index 191ac8018..89670eb62 100644
 --- a/src/plugins/vxlan/vxlan.c
 +++ b/src/plugins/vxlan/vxlan.c
 @@ -4,6 +4,7 @@
@@ -76,7 +113,17 @@ index 191ac8018..a10dcdabc 100644
  #include <vnet/ip/format.h>
  #include <vnet/fib/fib_entry.h>
  #include <vnet/fib/fib_table.h>
-@@ -409,6 +410,18 @@ int vnet_vxlan_add_del_tunnel
+@@ -85,6 +86,9 @@ format_vxlan_tunnel (u8 * s, va_list * args)
+   if (PREDICT_FALSE (ip46_address_is_multicast (&t->dst)))
+     s = format (s, "mcast-sw-if-idx %d ", t->mcast_sw_if_index);
+ 
++  if (PREDICT_FALSE (t->l3_promiscuous))
++    s = format (s, "l3-promiscuous ");
++
+   vec_foreach (flow_index, t->flow_index_by_hw_if_index)
+     if (*flow_index != ~0)
+       s = format (s, "flow-index %d [%U] ", *flow_index, format_flow_enabled_hw, *flow_index);
+@@ -409,6 +413,18 @@ int vnet_vxlan_add_del_tunnel
        if (p)
  	return VNET_API_ERROR_TUNNEL_EXIST;
  
@@ -95,15 +142,16 @@ index 191ac8018..a10dcdabc 100644
        /*if not set explicitly, default to l2 */
        if (a->decap_next_index == ~0)
  	a->decap_next_index = VXLAN_INPUT_NEXT_L2_INPUT;
-@@ -425,6 +438,7 @@ int vnet_vxlan_add_del_tunnel
+@@ -425,6 +441,8 @@ int vnet_vxlan_add_del_tunnel
  #define _(x) t->x = a->x;
        foreach_copy_field;
  #undef _
 +      t->decap_any = decap_any;
++      t->l3_promiscuous = decap_any;
  
        vxlan_rewrite (t, is_ip6);
        /*
-@@ -484,6 +498,27 @@ int vnet_vxlan_add_del_tunnel
+@@ -484,6 +502,27 @@ int vnet_vxlan_add_del_tunnel
  	  key6.value = (u64) dev_instance;
  	  add_failed = clib_bihash_add_del_24_8 (&vxm->vxlan6_tunnel_by_key,
  						 &key6, 1 /*add */ );
@@ -131,7 +179,7 @@ index 191ac8018..a10dcdabc 100644
  	}
        else
  	{
-@@ -495,6 +530,24 @@ int vnet_vxlan_add_del_tunnel
+@@ -495,6 +534,24 @@ int vnet_vxlan_add_del_tunnel
  	  key4.value = di.as_u64;
  	  add_failed = clib_bihash_add_del_16_8 (&vxm->vxlan4_tunnel_by_key,
  						 &key4, 1 /*add */ );
@@ -156,24 +204,24 @@ index 191ac8018..a10dcdabc 100644
  	}
  
        if (add_failed)
-@@ -512,6 +565,11 @@ int vnet_vxlan_add_del_tunnel
+@@ -512,6 +569,11 @@ int vnet_vxlan_add_del_tunnel
  			       ~0);
        vxm->tunnel_index_by_sw_if_index[sw_if_index] = dev_instance;
  
 +      /* SONiC VNET decap-any: mark this tunnel's ingress sw_if_index so
 +       * l2_to_bvi routes its decapped inner frames regardless of dst MAC. */
-+      if (t->decap_any)
++      if (t->l3_promiscuous)
 +	l2_bvi_set_l3_promiscuous (sw_if_index, 1);
 +
        /* setup l2 input config with l2 feature and bd 0 to drop packet */
        vec_validate (l2im->configs, sw_if_index);
        l2im->configs[sw_if_index].feature_bitmap = L2INPUT_FEAT_DROP;
-@@ -630,12 +688,102 @@ int vnet_vxlan_add_del_tunnel
+@@ -630,12 +692,102 @@ int vnet_vxlan_add_del_tunnel
  
        vxm->tunnel_index_by_sw_if_index[sw_if_index] = ~0;
  
 +      /* SONiC VNET decap-any: clear the L3-promiscuous mark for this ingress. */
-+      if (t->decap_any)
++      if (t->l3_promiscuous)
 +	l2_bvi_set_l3_promiscuous (sw_if_index, 0);
 +
        if (!is_ip6)
@@ -271,24 +319,105 @@ index 191ac8018..a10dcdabc 100644
  
        if (!ip46_address_is_multicast (&t->dst))
  	{
+@@ -1011,6 +1163,75 @@ vnet_int_vxlan_bypass_mode (u32 sw_if_index, u8 is_ip6, u8 is_enable)
+     }
+ }
+ 
++/* SONiC L3VNI decap: have the BVI route what a VXLAN tunnel decapsulates
++ * whatever the inner dst MAC, as for a tunnel into an L3 VNI, or stop it. The
++ * tunnel keeps its exact key, so it still receives from its remote only. A
++ * decap-any tunnel is always L3-promiscuous. */
++int
++vnet_vxlan_set_l3_promiscuous (u32 sw_if_index, u8 enable)
++{
++  vxlan_main_t *vxm = &vxlan_main;
++  vxlan_tunnel_t *t;
++  u32 ti;
++
++  if (sw_if_index >= vec_len (vxm->tunnel_index_by_sw_if_index) ||
++      (ti = vxm->tunnel_index_by_sw_if_index[sw_if_index]) == ~0)
++    return VNET_API_ERROR_INVALID_INTERFACE;
++  t = pool_elt_at_index (vxm->tunnels, ti);
++
++  enable = !!enable;
++  if (t->decap_any)
++    return enable ? 0 : VNET_API_ERROR_INVALID_VALUE;
++
++  t->l3_promiscuous = enable;
++  l2_bvi_set_l3_promiscuous (sw_if_index, enable);
++  return 0;
++}
++
++static clib_error_t *
++set_vxlan_l3_promiscuous_command_fn (vlib_main_t *vm, unformat_input_t *input,
++				     vlib_cli_command_t *cmd)
++{
++  vnet_main_t *vnm = vnet_get_main ();
++  u32 sw_if_index = ~0;
++  u8 enable = 1;
++  int rv;
++
++  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
++    {
++      if (sw_if_index == ~0 &&
++	  unformat (input, "%U", unformat_vnet_sw_interface, vnm,
++		    &sw_if_index))
++	;
++      else if (unformat (input, "disable"))
++	enable = 0;
++      else
++	return clib_error_return (0, "unknown input '%U'",
++				  format_unformat_error, input);
++    }
++  if (sw_if_index == ~0)
++    return clib_error_return (0, "interface required");
++
++  rv = vnet_vxlan_set_l3_promiscuous (sw_if_index, enable);
++  if (rv)
++    return clib_error_return (0, "failed: %U", format_vnet_api_errno, rv);
++  return 0;
++}
++
++/*?
++ * Have the BVI route what a VXLAN tunnel decapsulates whatever the inner
++ * destination MAC, as for a tunnel into an L3 VNI. The tunnel keeps receiving
++ * from its remote VTEP only.
++ *
++ * @cliexpar
++ * @cliexcmd{set vxlan l3-promiscuous vxlan_tunnel0}
++ * @cliexcmd{set vxlan l3-promiscuous vxlan_tunnel0 disable}
++?*/
++VLIB_CLI_COMMAND (set_vxlan_l3_promiscuous_command, static) = {
++  .path = "set vxlan l3-promiscuous",
++  .short_help = "set vxlan l3-promiscuous <vxlan-tunnel> [disable]",
++  .function = set_vxlan_l3_promiscuous_command_fn,
++};
+ 
+ static clib_error_t *
+ set_ip_vxlan_bypass (u32 is_ip6,
 diff --git a/src/plugins/vxlan/vxlan.h b/src/plugins/vxlan/vxlan.h
-index e319ae982..3d4b32345 100644
+index e319ae982..e113f2eca 100644
 --- a/src/plugins/vxlan/vxlan.h
 +++ b/src/plugins/vxlan/vxlan.h
-@@ -123,6 +123,12 @@ typedef struct
+@@ -123,6 +123,17 @@ typedef struct
    u32 dev_instance;		/* Real device instance in tunnel vector */
    u32 user_instance;		/* Instance name being shown to user */
  
 +  /* SONiC VNET decap-any: this tunnel is a secondary-VTEP decap term that
 +   * accepts VXLAN packets from any outer source for its local dst+vni. Only
-+   * such tunnels register the source-independent wildcard bihash entry and
-+   * enable L3-promiscuous receive on their BVI. */
++   * such tunnels register the source-independent wildcard bihash entry. */
 +  u8 decap_any;
++
++  /* SONiC L3VNI decap: the BVI routes what this tunnel decapsulates
++   * regardless of inner dst MAC. Always set for a decap-any tunnel; set or
++   * cleared on any other by vnet_vxlan_set_l3_promiscuous, which leaves the
++   * tunnel's exact key as it is. */
++  u8 l3_promiscuous;
 +
    VNET_DECLARE_REWRITE;
  } vxlan_tunnel_t;
  
-@@ -212,6 +218,11 @@ typedef struct
+@@ -212,10 +223,16 @@ typedef struct
    u16 dst_port;
  } vnet_vxlan_add_del_tunnel_args_t;
  
@@ -300,18 +429,50 @@ index e319ae982..3d4b32345 100644
  int vnet_vxlan_add_del_tunnel
    (vnet_vxlan_add_del_tunnel_args_t * a, u32 * sw_if_indexp);
  
+ void vnet_int_vxlan_bypass_mode (u32 sw_if_index, u8 is_ip6, u8 is_enable);
++int vnet_vxlan_set_l3_promiscuous (u32 sw_if_index, u8 enable);
+ 
+ int vnet_vxlan_add_del_rx_flow (u32 hw_if_index, u32 t_imdex, int is_add);
+ 
+diff --git a/src/plugins/vxlan/vxlan_api.c b/src/plugins/vxlan/vxlan_api.c
+index c1257175c..f7ec12140 100644
+--- a/src/plugins/vxlan/vxlan_api.c
++++ b/src/plugins/vxlan/vxlan_api.c
+@@ -94,6 +94,21 @@ static void
+   REPLY_MACRO (VL_API_SW_INTERFACE_SET_VXLAN_BYPASS_REPLY);
+ }
+ 
++static void
++vl_api_vxlan_tunnel_set_l3_promiscuous_t_handler (
++  vl_api_vxlan_tunnel_set_l3_promiscuous_t *mp)
++{
++  vl_api_vxlan_tunnel_set_l3_promiscuous_reply_t *rmp;
++  int rv = 0;
++
++  VALIDATE_SW_IF_INDEX (mp);
++
++  rv = vnet_vxlan_set_l3_promiscuous (ntohl (mp->sw_if_index), mp->enable);
++  BAD_SW_IF_INDEX_LABEL;
++
++  REPLY_MACRO (VL_API_VXLAN_TUNNEL_SET_L3_PROMISCUOUS_REPLY);
++}
++
+ static int
+ vxlan_add_del_tunnel_clean_input (vnet_vxlan_add_del_tunnel_args_t *a,
+ 				  u32 encap_vrf_id)
 diff --git a/src/vnet/l2/l2_bvi.c b/src/vnet/l2/l2_bvi.c
-index a3c665404..beecc7f98 100644
+index a3c665404..5d1e081cf 100644
 --- a/src/vnet/l2/l2_bvi.c
 +++ b/src/vnet/l2/l2_bvi.c
-@@ -9,6 +9,40 @@
+@@ -9,6 +9,42 @@
  #include <vnet/l2/l2_fwd.h>
  #include <vnet/l2/l2_flood.h>
  #include <vnet/l2/l2_bvi.h>
 +#include <vppinfra/bitmap.h>
 +
-+/* SONiC VNET decap-and-route (RIOT): a frame that ingressed on a secondary-
-+ * VTEP "decap-any" VXLAN tunnel and is being flooded to a BVI is a decap-and-
++/* SONiC VNET decap-and-route (RIOT): a frame that ingressed on an L3-
++ * promiscuous VXLAN tunnel (every "decap-any" tunnel, and any other set so,
++ * as a tunnel into an L3 VNI is) and is being flooded to a BVI is a decap-and-
 + * route packet. On real hardware VXLAN decap-and-route is MAC-agnostic, but
 + * VPP's BVI applies a strict my-mac L2 filter, so decapped frames whose inner
 + * dst MAC != the router/BVI MAC are dropped instead of being L3-routed in the
@@ -319,11 +480,12 @@ index a3c665404..beecc7f98 100644
 + * regardless of dst MAC. Ordinary L2/EVPN VXLAN tunnels and normal L2 ports
 + * keep strict my-mac semantics.
 + *
-+ * The set of decap-any ingress sw_if_indexes is maintained as a bitmap owned
-+ * here (vnet layer) and populated by the vxlan plugin via
-+ * l2_bvi_set_l3_promiscuous() at tunnel add/del. This keeps the data-plane
-+ * check an O(1) bitmap test - no per-packet pool/device-class lookups - and
-+ * scopes the behaviour to exactly the decap-any terms. */
++ * The set of L3-promiscuous ingress sw_if_indexes is maintained as a bitmap
++ * owned here (vnet layer) and populated by the vxlan plugin via
++ * l2_bvi_set_l3_promiscuous() at tunnel add/del and when a tunnel is set or
++ * cleared. This keeps the data-plane check an O(1) bitmap test - no
++ * per-packet pool/device-class lookups - and scopes the behaviour to exactly
++ * those tunnels. */
 +static uword *l2_bvi_l3_promiscuous_bitmap;
 +
 +void
@@ -375,10 +537,10 @@ index 1087190e6..305ab7ae3 100644
    /* Save L2 header position which may be changed due to packet replication */
 diff --git a/test/test_vxlan_decap_any.py b/test/test_vxlan_decap_any.py
 new file mode 100644
-index 000000000..439b4d87e
+index 000000000..981d1af1f
 --- /dev/null
 +++ b/test/test_vxlan_decap_any.py
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,237 @@
 +#!/usr/bin/env python3
 +
 +import unittest
@@ -392,6 +554,8 @@ index 000000000..439b4d87e
 +from scapy.layers.l2 import Ether
 +from scapy.layers.vxlan import VXLAN
 +from scapy.packet import Raw
++from vpp_bvi_interface import VppBviInterface
++from vpp_l2 import L2_PORT_TYPE, VppBridgeDomain, VppBridgeDomainPort
 +from vpp_vxlan_tunnel import VppVxlanTunnel
 +
 +VXLAN_DECAP_ANY_FLAG = 1 << 31
@@ -407,7 +571,7 @@ index 000000000..439b4d87e
 +    def setUpClass(cls):
 +        super().setUpClass()
 +        try:
-+            cls.create_pg_interfaces(range(2))
++            cls.create_pg_interfaces(range(3))
 +
 +            for pg in cls.pg_interfaces:
 +                pg.admin_up()
@@ -416,6 +580,8 @@ index 000000000..439b4d87e
 +            cls.pg0.resolve_arp()
 +            cls.pg0.config_ip6()
 +            cls.pg0.resolve_ndp()
++            cls.pg2.config_ip4()
++            cls.pg2.resolve_arp()
 +        except Exception:
 +            cls.tearDownClass()
 +            raise
@@ -489,6 +655,124 @@ index 000000000..439b4d87e
 +            self.pg0.local_ip6,
 +            self.pg0.remote_ip6,
 +            2000,
++        )
++
++    def _add_bd_tunnel(self, bd, local, remote, vni, decap_next_index):
++        tunnel = VppVxlanTunnel(
++            self,
++            src=local,
++            dst=remote,
++            vni=vni,
++            decap_next_index=decap_next_index,
++        )
++        tunnel.add_vpp_config()
++        tunnel.admin_up()
++        # Split horizon keeps flooded frames off the other tunnels.
++        self.vapi.sw_interface_set_l2_bridge(
++            rx_sw_if_index=tunnel.sw_if_index, bd_id=bd.bd_id, shg=1, enable=1
++        )
++        return tunnel
++
++    def _remove_bd_tunnel(self, bd, tunnel):
++        self.vapi.sw_interface_set_l2_bridge(
++            rx_sw_if_index=tunnel.sw_if_index, bd_id=bd.bd_id, enable=0
++        )
++        tunnel.remove_vpp_config()
++
++    def _set_l3_promiscuous(self, tunnel, enable):
++        self.vapi.vxlan_tunnel_set_l3_promiscuous(
++            sw_if_index=tunnel.sw_if_index, enable=enable
++        )
++
++    def _verify_l3_promiscuous(self, outer, local, configured_remote, bd_id, vni):
++        other_remote = str(ip_address(configured_remote) + 1)
++        decap_any_remote = str(ip_address(configured_remote) + 2)
++
++        bd = VppBridgeDomain(self, bd_id)
++        bd.add_vpp_config()
++        bvi = VppBviInterface(self)
++        bvi.admin_up()
++        bvi.config_ip4()
++        VppBridgeDomainPort(self, bd, bvi, port_type=L2_PORT_TYPE.BVI).add_vpp_config()
++
++        # The inner dst MAC is neither the BVI's nor known to the bridge
++        # domain, so only an L3-promiscuous ingress gets the frame routed.
++        inner = (
++            Ether(src="00:11:22:33:44:55", dst="00:55:44:33:22:11")
++            / IP(src="198.51.100.1", dst=self.pg2.remote_ip4, ttl=64)
++            / UDP(sport=1111, dport=2222)
++            / Raw(b"\xa5" * 64)
++        )
++        exact = self._encapsulate(outer, configured_remote, local, vni, inner)
++        unmatched = self._encapsulate(outer, other_remote, local, vni, inner)
++
++        def expect_routed(pkt):
++            received = self.send_and_expect(self.pg0, [pkt], self.pg2)
++            self.assertEqual(received[0][IP].dst, self.pg2.remote_ip4)
++            self.assertEqual(received[0][IP].ttl, 63)
++
++        tunnel = self._add_bd_tunnel(
++            bd, local, configured_remote, vni, VXLAN_INPUT_NEXT_L2_INPUT
++        )
++        self.send_and_assert_no_replies(self.pg0, [exact])
++
++        self._set_l3_promiscuous(tunnel, True)
++        self.assertIn("l3-promiscuous", self.vapi.cli("show vxlan tunnel"))
++        expect_routed(exact)
++        # An L3-promiscuous tunnel keeps the exact key only.
++        self.send_and_assert_no_replies(self.pg0, [unmatched])
++
++        self._set_l3_promiscuous(tunnel, False)
++        self.send_and_assert_no_replies(self.pg0, [exact])
++        self._set_l3_promiscuous(tunnel, True)
++        expect_routed(exact)
++
++        decap_any = self._add_bd_tunnel(
++            bd, local, decap_any_remote, vni, VXLAN_DECAP_ANY_L2
++        )
++        expect_routed(exact)
++        expect_routed(unmatched)
++        # A decap-any tunnel is always L3-promiscuous.
++        self._set_l3_promiscuous(decap_any, True)
++        with self.vapi.assert_negative_api_retval():
++            self._set_l3_promiscuous(decap_any, False)
++        expect_routed(unmatched)
++
++        # The wildcard is not handed to the remaining L3-promiscuous tunnel.
++        self._remove_bd_tunnel(bd, decap_any)
++        self.send_and_assert_no_replies(self.pg0, [unmatched])
++        expect_routed(exact)
++
++        # A new tunnel, even at the freed sw_if_index, starts with it off.
++        self._remove_bd_tunnel(bd, tunnel)
++        tunnel = self._add_bd_tunnel(
++            bd, local, configured_remote, vni, VXLAN_INPUT_NEXT_L2_INPUT
++        )
++        self.send_and_assert_no_replies(self.pg0, [exact])
++        self._remove_bd_tunnel(bd, tunnel)
++
++        # Only a VXLAN tunnel takes it.
++        with self.vapi.assert_negative_api_retval():
++            self._set_l3_promiscuous(self.pg0, True)
++
++    def test_ip4_l3_promiscuous(self):
++        """IPv4 VXLAN L3-promiscuous set and clear at runtime"""
++        self._verify_l3_promiscuous(
++            IP,
++            self.pg0.local_ip4,
++            self.pg0.remote_ip4,
++            10,
++            3000,
++        )
++
++    def test_ip6_l3_promiscuous(self):
++        """IPv6 VXLAN L3-promiscuous set and clear at runtime"""
++        self._verify_l3_promiscuous(
++            IPv6,
++            self.pg0.local_ip6,
++            self.pg0.remote_ip6,
++            11,
++            4000,
 +        )
 +
 +
