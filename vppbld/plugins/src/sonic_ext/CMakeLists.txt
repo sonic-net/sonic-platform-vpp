@@ -13,9 +13,8 @@
 
 include_directories(${CMAKE_SOURCE_DIR})
 
-# for generated API headers (sonic_ext_copp.api.*, sonic_ext_trim.api.*,
-# sonic_ext_tunnel.api.*, sonic_ext_subnet_decap.api.*,
-# sonic_ext_isolation.api.*, sonic_ext_acl.api.*):
+# for generated API headers (sonic_ext_copp.api.*, sonic_ext_trim.api.*, sonic_ext_tunnel.api.*, sonic_ext_subnet_decap.api.*,
+# sonic_ext_isolation.api.*, sonic_ext_acl.api.*, sonic_ext_macsec.api.*):
 include_directories(${CMAKE_BINARY_DIR})
 
 add_vpp_plugin(sonic_ext
@@ -57,11 +56,17 @@ add_vpp_plugin(sonic_ext
   trim_cli.c
   acl_ext.c
   acl_ext_api.c
+  macsec.c
+  macsec_api.c
+  macsec_cli.c
+  macsec_encrypt_node.c
+  macsec_decrypt_node.c
 
   API_FILES
   sonic_ext.api
   sonic_ext_copp.api
   sonic_ext_trim.api
+  sonic_ext_macsec.api
   sonic_ext_tunnel.api
   sonic_ext_subnet_decap.api
   sonic_ext_acl.api

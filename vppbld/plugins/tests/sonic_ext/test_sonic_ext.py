@@ -62,6 +62,7 @@ class SonicExtAllFeaturesBase(VppTestCase):
         "l2-vlan-filter": "saivpp",
         "pbh": "saivpp",
         "iface-loopback": "saivpp",
+        "macsec": "saivpp",
         "tunnel-encap-ttl": "saivpp",
         "subnet-decap": "saivpp",
         "isolation-group": "saivpp",
