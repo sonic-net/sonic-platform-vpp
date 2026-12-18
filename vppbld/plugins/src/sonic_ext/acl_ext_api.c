@@ -39,6 +39,8 @@ sonic_acl_ext_decode (const vl_api_sonic_acl_ext_t *in,
   e->outer_vlan_id_mask = clib_net_to_host_u16 (in->outer_vlan_id_mask);
   e->mirror_sw_if_index = clib_net_to_host_u32 (in->mirror_sw_if_index);
   e->mirror_flags = clib_net_to_host_u32 (in->mirror_flags);
+  e->dscp = in->dscp;
+  e->dscp_mask = in->dscp_mask;
 }
 
 static void
@@ -51,6 +53,8 @@ sonic_acl_ext_encode (const sonic_acl_ext_entry_t *e,
   out->outer_vlan_id_mask = clib_host_to_net_u16 (e->outer_vlan_id_mask);
   out->mirror_sw_if_index = clib_host_to_net_u32 (e->mirror_sw_if_index);
   out->mirror_flags = clib_host_to_net_u32 (e->mirror_flags);
+  out->dscp = e->dscp;
+  out->dscp_mask = e->dscp_mask;
 }
 
 static void

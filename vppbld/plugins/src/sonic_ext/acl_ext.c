@@ -21,6 +21,7 @@
  *                               sub-interface; low 16 bits as a native hash
  *                               key field
  *   OUTER_VLAN  MATCH           masked VLAN compare in match () only
+ *   DSCP        MATCH           masked DSCP compare in match () only
  *   MIRROR      ACTION          deferred stamp or immediate clone
  *
  * A context with MATCH rules skips the ACL session cache and so may not
@@ -34,6 +35,7 @@
 #include <sonic_ext/sonic_ext.h>
 #include <sonic_ext/acl_ext.h>
 #include <sonic_ext/outer_vlan.h>
+#include <sonic_ext/acl_dscp.h>
 
 static_always_inline sonic_acl_ext_entry_t *
 sonic_acl_ext_get (u32 ext_index)
@@ -70,6 +72,16 @@ sonic_acl_ext_fill (vlib_buffer_t *b, u32 sw_if_index, int is_input,
 	  sp->valid |= SONIC_ACL_FIELD_OUTER_VLAN;
 	}
     }
+
+  if (ctx_fields & SONIC_ACL_FIELD_DSCP)
+    {
+      u8 dscp;
+      if (sonic_acl_fill_dscp (b, is_ip6, is_input, is_l2_path, &dscp))
+	{
+	  sp->dscp = dscp;
+	  sp->valid |= SONIC_ACL_FIELD_DSCP;
+	}
+    }
 }
 
 static int
@@ -97,6 +109,13 @@ sonic_acl_ext_match (u32 ext_index, const fa_5tuple_t *t,
       if (!(sp->valid & SONIC_ACL_FIELD_OUTER_VLAN))
 	return 0;
       if ((sp->outer_vlan_id ^ e->outer_vlan_id) & e->outer_vlan_id_mask)
+	return 0;
+    }
+  if (e->flags & SONIC_ACL_F_DSCP)
+    {
+      if (!(sp->valid & SONIC_ACL_FIELD_DSCP))
+	return 0;
+      if (!sonic_acl_match_dscp (sp->dscp, e->dscp, e->dscp_mask))
 	return 0;
     }
   return 1;
@@ -243,6 +262,8 @@ format_sonic_acl_ext (u8 *s, va_list *args)
   if (e->flags & SONIC_ACL_F_OUTER_VLAN)
     s = format (s, "outer-vlan %u mask 0x%x ", e->outer_vlan_id,
 		e->outer_vlan_id_mask);
+  if (e->flags & SONIC_ACL_F_DSCP)
+    s = format (s, "dscp %u mask 0x%x ", e->dscp, e->dscp_mask);
   if (e->flags & SONIC_ACL_F_MIRROR)
     {
       if (vnet_sw_interface_is_valid (vnm, e->mirror_sw_if_index))
@@ -267,6 +288,8 @@ sonic_acl_ext_validate (const sonic_acl_ext_entry_t *e, u8 is_permit)
   if ((e->flags & SONIC_ACL_F_OUTER_VLAN) &&
       ((e->outer_vlan_id | e->outer_vlan_id_mask) & ~0xfff))
     return VNET_API_ERROR_INVALID_VALUE;
+  if ((e->flags & SONIC_ACL_F_DSCP) && ((e->dscp | e->dscp_mask) & ~0x3f))
+    return VNET_API_ERROR_INVALID_VALUE;
   if (e->flags & SONIC_ACL_F_MIRROR)
     {
       if (e->mirror_flags & ~SONIC_ACL_MIRROR_DEFERRED)
@@ -275,7 +298,8 @@ sonic_acl_ext_validate (const sonic_acl_ext_entry_t *e, u8 is_permit)
 	return VNET_API_ERROR_INVALID_VALUE;
     }
   /* a qualifier skips the session cache, which reflect relies on */
-  if ((e->flags & (SONIC_ACL_F_IN_PORT | SONIC_ACL_F_OUTER_VLAN)) &&
+  if ((e->flags &
+       (SONIC_ACL_F_IN_PORT | SONIC_ACL_F_OUTER_VLAN | SONIC_ACL_F_DSCP)) &&
       is_permit == 2)
     return VNET_API_ERROR_UNSUPPORTED;
   return 0;
@@ -291,6 +315,9 @@ sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e, acl_ext_rule_t *ext)
   /* a zero VLAN mask matches any VLAN */
   if ((flags & SONIC_ACL_F_OUTER_VLAN) && !e->outer_vlan_id_mask)
     flags &= ~SONIC_ACL_F_OUTER_VLAN;
+  /* a zero DSCP mask matches any DSCP */
+  if ((flags & SONIC_ACL_F_DSCP) && !e->dscp_mask)
+    flags &= ~SONIC_ACL_F_DSCP;
 
   ext->ext_index = ~0;
   ext->ext_flags = 0;
@@ -302,6 +329,7 @@ sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e, acl_ext_rule_t *ext)
   *entry = *e;
   entry->flags = flags;
   entry->outer_vlan_id &= entry->outer_vlan_id_mask;
+  entry->dscp &= entry->dscp_mask;
 
   ext->ext_index = entry - sem->acl_exts;
   if (flags & SONIC_ACL_F_IN_PORT)
@@ -313,6 +341,11 @@ sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e, acl_ext_rule_t *ext)
     {
       ext->ext_flags |= ACL_EXT_F_MATCH;
       ext->ext_fields |= SONIC_ACL_FIELD_OUTER_VLAN;
+    }
+  if (flags & SONIC_ACL_F_DSCP)
+    {
+      ext->ext_flags |= ACL_EXT_F_MATCH;
+      ext->ext_fields |= SONIC_ACL_FIELD_DSCP;
     }
   if (flags & SONIC_ACL_F_MIRROR)
     ext->ext_flags |= ACL_EXT_F_ACTION;
@@ -371,12 +404,14 @@ sonic_ext_show_acl_ext_fn (vlib_main_t *vm, unformat_input_t *input,
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
   sonic_acl_ext_entry_t *e;
-  u32 n_in_port = 0, n_outer_vlan = 0, n_mirror = 0, n_deferred = 0;
+  u32 n_in_port = 0, n_outer_vlan = 0, n_dscp = 0, n_mirror = 0,
+      n_deferred = 0;
 
   pool_foreach (e, sem->acl_exts)
     {
       n_in_port += (e->flags & SONIC_ACL_F_IN_PORT) != 0;
       n_outer_vlan += (e->flags & SONIC_ACL_F_OUTER_VLAN) != 0;
+      n_dscp += (e->flags & SONIC_ACL_F_DSCP) != 0;
       if (e->flags & SONIC_ACL_F_MIRROR)
 	{
 	  n_mirror++;
@@ -392,6 +427,7 @@ sonic_ext_show_acl_ext_fn (vlib_main_t *vm, unformat_input_t *input,
   vlib_cli_output (vm, "  extended rules: %u", pool_elts (sem->acl_exts));
   vlib_cli_output (vm, "  in-port: %u", n_in_port);
   vlib_cli_output (vm, "  outer-vlan: %u", n_outer_vlan);
+  vlib_cli_output (vm, "  dscp: %u", n_dscp);
   vlib_cli_output (vm, "  mirror: %u (deferred %u)", n_mirror, n_deferred);
   return 0;
 }
