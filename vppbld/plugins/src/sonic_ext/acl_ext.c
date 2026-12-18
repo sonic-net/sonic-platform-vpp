@@ -22,6 +22,8 @@
  *                               key field
  *   OUTER_VLAN  MATCH           masked VLAN compare in match () only
  *   MIRROR      ACTION          deferred stamp or immediate clone
+ *   VXLAN       MATCH_ONLY      match inner IP prefixes and VNI, then
+ *                               rewrite the inner source MAC
  *
  * A context with MATCH rules skips the ACL session cache and so may not
  * hold permit+reflect rules; the ACL plugin enforces that.
@@ -34,6 +36,15 @@
 #include <sonic_ext/sonic_ext.h>
 #include <sonic_ext/acl_ext.h>
 #include <sonic_ext/outer_vlan.h>
+#include <sonic_ext/vxlan_rewrite.h>
+
+enum
+{
+  SONIC_ACL_HASH_VXLAN4 = 1,
+  SONIC_ACL_HASH_VXLAN6,
+};
+
+static u32 sonic_acl_vxlan_input_nodes[2] = { ~0, ~0 };
 
 static_always_inline sonic_acl_ext_entry_t *
 sonic_acl_ext_get (u32 ext_index)
@@ -70,6 +81,9 @@ sonic_acl_ext_fill (vlib_buffer_t *b, u32 sw_if_index, int is_input,
 	  sp->valid |= SONIC_ACL_FIELD_OUTER_VLAN;
 	}
     }
+  if ((ctx_fields & SONIC_ACL_FIELD_VXLAN) && !is_input &&
+      sonic_acl_vxlan_fill (b, is_ip6, is_l2_path, sonic_acl_vxlan_input_nodes[is_ip6], sp))
+    sp->valid |= SONIC_ACL_FIELD_VXLAN;
 }
 
 static int
@@ -84,6 +98,19 @@ sonic_acl_ext_match (u32 ext_index, const fa_5tuple_t *t,
     return 0;
 
   e = sonic_acl_ext_get (ext_index);
+  if (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC)
+    {
+      if (!(sp->valid & SONIC_ACL_FIELD_VXLAN) || sp->inner_is_ip6 != e->inner_is_ip6 ||
+	  (sp->tunnel_vni & e->tunnel_vni_mask) != e->tunnel_vni)
+	return 0;
+
+      for (u32 i = 0; i < ARRAY_LEN (e->inner_addr); i++)
+	for (u32 word = 0; word < 2; word++)
+	  if ((sp->inner_addr[i].as_u64[word] & e->inner_mask[i].as_u64[word]) !=
+	      e->inner_addr[i].as_u64[word])
+	    return 0;
+      return 1;
+    }
   if (e->flags & SONIC_ACL_F_IN_PORT)
     {
       if (!(sp->valid & SONIC_ACL_FIELD_RX_PORT))
@@ -152,11 +179,22 @@ sonic_acl_ext_action (vlib_main_t *vm, vlib_buffer_t *b, u32 ext_index,
 		      const acl_ext_pkt_t *pkt)
 {
   const sonic_acl_ext_entry_t *e = sonic_acl_ext_get (ext_index);
+
+  if (!action)
+    return action;
+
+  if (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC)
+    {
+      const sonic_acl_ext_pkt_t *sp = (const sonic_acl_ext_pkt_t *) pkt;
+      sonic_acl_vxlan_rewrite (b, sp, e->inner_src_mac);
+      return action;
+    }
+
+  if (!(e->flags & SONIC_ACL_F_MIRROR))
+    return action;
+
   vnet_main_t *vnm = vnet_get_main ();
   u32 mirror_sw_if_index = e->mirror_sw_if_index;
-
-  if (!(e->flags & SONIC_ACL_F_MIRROR) || !action)
-    return action;
 
   /* Never mirror a mirror clone: an encapped copy re-entering an ACL node
    * would stack another encap on every pass. The destination comes from
@@ -184,6 +222,28 @@ sonic_acl_ext_hash_mask (u32 ext_index, int is_ip6, fa_5tuple_t *mask,
 {
   const sonic_acl_ext_entry_t *e = sonic_acl_ext_get (ext_index);
 
+  if (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC)
+    {
+      /* The generic ACL left these bits empty for an owner-only match.
+       * Use the address slots for inner prefixes and the ports for the VNI. */
+      for (u32 i = 0; i < ARRAY_LEN (e->inner_addr); i++)
+	if (e->inner_is_ip6)
+	  {
+	    mask->ip6_addr[i] = e->inner_mask[i].ip6;
+	    match->ip6_addr[i] = e->inner_addr[i].ip6;
+	  }
+	else
+	  {
+	    mask->ip4_addr[i] = e->inner_mask[i].ip4;
+	    match->ip4_addr[i] = e->inner_addr[i].ip4;
+	  }
+      mask->l4.port[0] = (u16) e->tunnel_vni_mask;
+      mask->l4.port[1] = e->tunnel_vni_mask >> 16;
+      match->l4.port[0] = (u16) e->tunnel_vni;
+      match->l4.port[1] = e->tunnel_vni >> 16;
+      return e->inner_is_ip6 ? SONIC_ACL_HASH_VXLAN6 : SONIC_ACL_HASH_VXLAN4;
+    }
+
   /* Native field: the tuple already carries the RX interface on the input
    * arc. match () still compares the full index. */
   if (e->flags & SONIC_ACL_F_IN_PORT)
@@ -198,8 +258,25 @@ static int
 sonic_acl_ext_hash_fill (const acl_ext_pkt_t *p, u16 ext_layout, int is_ip6,
 			 const fa_5tuple_t *mask, fa_5tuple_t *key)
 {
-  /* no borrowed-byte layout is defined: skip such a mask type */
-  return 0;
+  const sonic_acl_ext_pkt_t *sp = (const sonic_acl_ext_pkt_t *) p;
+  if (!(sp->valid & SONIC_ACL_FIELD_VXLAN))
+    return 0;
+
+  u16 layout = sp->inner_is_ip6 ? SONIC_ACL_HASH_VXLAN6 : SONIC_ACL_HASH_VXLAN4;
+  if (ext_layout != layout)
+    return 0;
+
+  for (u32 i = 0; i < ARRAY_LEN (sp->inner_addr); i++)
+    if (sp->inner_is_ip6)
+      {
+	key->ip6_addr[i] = sp->inner_addr[i].ip6;
+	ip6_address_mask (&key->ip6_addr[i], &mask->ip6_addr[i]);
+      }
+    else
+      key->ip4_addr[i].as_u32 = sp->inner_addr[i].ip4.as_u32 & mask->ip4_addr[i].as_u32;
+  key->l4.port[0] = (u16) sp->tunnel_vni & mask->l4.port[0];
+  key->l4.port[1] = (sp->tunnel_vni >> 16) & mask->l4.port[1];
+  return 1;
 }
 
 static int
@@ -208,7 +285,7 @@ sonic_acl_ext_validate_bind (u32 ext_index, u32 sw_if_index, int is_input)
   const sonic_acl_ext_entry_t *e = sonic_acl_ext_get (ext_index);
 
   if (is_input)
-    return 0;
+    return (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC) ? VNET_API_ERROR_UNSUPPORTED : 0;
   if (e->flags & SONIC_ACL_F_IN_PORT)
     return VNET_API_ERROR_UNSUPPORTED;
   if ((e->flags & SONIC_ACL_F_MIRROR) &&
@@ -253,6 +330,9 @@ format_sonic_acl_ext (u8 *s, va_list *args)
       if (e->mirror_flags & SONIC_ACL_MIRROR_DEFERRED)
 	s = format (s, " deferred");
     }
+  if (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC)
+    s = format (s, "vxlan-vni %u mask 0x%x set-inner-src-mac %U", e->tunnel_vni, e->tunnel_vni_mask,
+		format_ethernet_address, e->inner_src_mac);
   return s;
 }
 
@@ -272,6 +352,13 @@ sonic_acl_ext_validate (const sonic_acl_ext_entry_t *e, u8 is_permit)
       if (e->mirror_flags & ~SONIC_ACL_MIRROR_DEFERRED)
 	return VNET_API_ERROR_INVALID_VALUE;
       if (is_permit != 1)
+	return VNET_API_ERROR_INVALID_VALUE;
+    }
+  if (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC)
+    {
+      if (e->flags != SONIC_ACL_F_SET_INNER_SRC_MAC)
+	return VNET_API_ERROR_UNSUPPORTED;
+      if (is_permit != 1 || ((e->tunnel_vni | e->tunnel_vni_mask) & ~SONIC_ACL_VXLAN_VNI_MASK))
 	return VNET_API_ERROR_INVALID_VALUE;
     }
   /* a qualifier skips the session cache, which reflect relies on */
@@ -302,6 +389,7 @@ sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e, acl_ext_rule_t *ext)
   *entry = *e;
   entry->flags = flags;
   entry->outer_vlan_id &= entry->outer_vlan_id_mask;
+  entry->tunnel_vni &= entry->tunnel_vni_mask;
 
   ext->ext_index = entry - sem->acl_exts;
   if (flags & SONIC_ACL_F_IN_PORT)
@@ -316,6 +404,11 @@ sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e, acl_ext_rule_t *ext)
     }
   if (flags & SONIC_ACL_F_MIRROR)
     ext->ext_flags |= ACL_EXT_F_ACTION;
+  if (flags & SONIC_ACL_F_SET_INNER_SRC_MAC)
+    {
+      ext->ext_flags |= ACL_EXT_F_MATCH | ACL_EXT_F_MATCH_ONLY | ACL_EXT_F_HASH | ACL_EXT_F_ACTION;
+      ext->ext_fields |= SONIC_ACL_FIELD_VXLAN;
+    }
 }
 
 void
@@ -356,6 +449,13 @@ sonic_acl_ext_init (vlib_main_t *vm)
       return;
     }
 
+  const vlib_node_t *vxlan4 = vlib_get_node_by_name (vm, (u8 *) "vxlan4-input");
+  const vlib_node_t *vxlan6 = vlib_get_node_by_name (vm, (u8 *) "vxlan6-input");
+  if (vxlan4)
+    sonic_acl_vxlan_input_nodes[0] = vxlan4->index;
+  if (vxlan6)
+    sonic_acl_vxlan_input_nodes[1] = vxlan6->index;
+
   rv = ap->register_hooks (&hooks);
   if (rv)
     clib_warning ("sonic_ext: acl rule extension registration failed (%d); "
@@ -366,17 +466,18 @@ sonic_acl_ext_init (vlib_main_t *vm)
 }
 
 static clib_error_t *
-sonic_ext_show_acl_ext_fn (vlib_main_t *vm, unformat_input_t *input,
-			   vlib_cli_command_t *cmd)
+sonic_ext_show_acl_ext_fn (vlib_main_t *vm, unformat_input_t *input, vlib_cli_command_t *cmd)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
   sonic_acl_ext_entry_t *e;
   u32 n_in_port = 0, n_outer_vlan = 0, n_mirror = 0, n_deferred = 0;
+  u32 n_vxlan_rewrite = 0;
 
   pool_foreach (e, sem->acl_exts)
     {
       n_in_port += (e->flags & SONIC_ACL_F_IN_PORT) != 0;
       n_outer_vlan += (e->flags & SONIC_ACL_F_OUTER_VLAN) != 0;
+      n_vxlan_rewrite += (e->flags & SONIC_ACL_F_SET_INNER_SRC_MAC) != 0;
       if (e->flags & SONIC_ACL_F_MIRROR)
 	{
 	  n_mirror++;
@@ -393,6 +494,7 @@ sonic_ext_show_acl_ext_fn (vlib_main_t *vm, unformat_input_t *input,
   vlib_cli_output (vm, "  in-port: %u", n_in_port);
   vlib_cli_output (vm, "  outer-vlan: %u", n_outer_vlan);
   vlib_cli_output (vm, "  mirror: %u (deferred %u)", n_mirror, n_deferred);
+  vlib_cli_output (vm, "  vxlan inner source MAC rewrite: %u", n_vxlan_rewrite);
   return 0;
 }
 

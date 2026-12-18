@@ -16,6 +16,7 @@ from ipaddress import ip_address, ip_network
 from scapy.layers.inet import IP, UDP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
 from scapy.layers.l2 import Dot1Q, Dot1AD, Ether
+from scapy.layers.vxlan import VXLAN
 from scapy.packet import Raw
 
 from asfframework import VppTestRunner
@@ -27,6 +28,7 @@ NO_INDEX = 0xFFFFFFFF
 # sonic_ext_acl.api
 SONIC_ACL_EXT_IN_PORT = 0x1
 SONIC_ACL_EXT_OUTER_VLAN = 0x2
+SONIC_ACL_EXT_SET_INNER_SRC_MAC = 0x8
 
 VNET_API_ERROR_INVALID_VALUE = -7
 VNET_API_ERROR_FEATURE_DISABLED = -30
@@ -256,6 +258,119 @@ class SonicAclExtCase(VppTestCase):
         self.assertEqual(self.counter(acl, rule) - before_rule, 1)
         self.assertEqual(self.hash_hits(acl, rule) - before_hash, int(hashed))
         return captured
+
+
+@unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
+@unittest.skipIf("linux-cp" in config.excluded_plugins, "Exclude linux-cp plugin tests")
+@unittest.skipIf("sonic_ext" in config.excluded_plugins, "Exclude sonic-ext plugin tests")
+@unittest.skipIf("vxlan" in config.excluded_plugins, "Exclude VXLAN plugin tests")
+class TestSonicVxlanAcl(SonicAclExtCase):
+    """Match VXLAN inner headers and rewrite only the winning permit rule."""
+
+    extra_vpp_plugin_config = SonicAclExtCase.extra_vpp_plugin_config + [
+        "plugin", "vxlan_plugin.so", "{", "enable", "}",
+    ]
+    port = 47890
+    original_mac = "02:00:00:00:20:01"
+    rewrite_mac = "02:00:00:00:20:09"
+
+    def add_listener(self, ipv6):
+        tunnel = dict(src_address="2001:db8:3::1" if ipv6 else "203.0.113.1",
+                      dst_address="2001:db8:3::2" if ipv6 else "203.0.113.2",
+                      src_port=self.port, dst_port=self.port, vni=1,
+                      mcast_sw_if_index=NO_INDEX, decap_next_index=NO_INDEX)
+        self.rpc("vxlan_add_del_tunnel_v3", is_add=1, **tunnel)
+        self.addCleanup(self.rpc, "vxlan_add_del_tunnel_v3", is_add=0, **tunnel)
+
+    def rewrite_rule(self, ipv6=False):
+        rule = self.rule(ipv6=ipv6, src="2001:db8:4::/64" if ipv6 else "10.1.0.0/16")
+        rule["rule"]["dst_prefix"] = "2001:db8:5::/64" if ipv6 else "10.2.0.0/16"
+        rule["ext"] = dict(flags=SONIC_ACL_EXT_SET_INNER_SRC_MAC, tunnel_vni=0x12345,
+                           tunnel_vni_mask=0xFFFFF0, inner_src_mac=self.rewrite_mac)
+        return rule
+
+    def vxlan_packet(self, outer_ip6, inner_ip6=False, vni=0x12349, inner_dst=None,
+                     dport=None, udp_checksum=None):
+        datagram = self.packet(outer_ip6)[Ether]
+        datagram[UDP].remove_payload()
+        datagram[UDP].dport = self.port if dport is None else dport
+        datagram[UDP].chksum = udp_checksum
+        datagram /= VXLAN(flags=0x08, vni=vni)
+        datagram /= Ether(src=self.original_mac, dst="02:00:00:00:20:02") / Dot1Q(vlan=17)
+        if inner_ip6:
+            datagram /= IPv6(src="2001:db8:4::1", dst=inner_dst or "2001:db8:5::2")
+        else:
+            datagram /= IP(src="10.1.0.1", dst=inner_dst or "10.2.0.1")
+        return datagram / UDP() / Raw(b"VXLAN inner ACL rewrite")
+
+    def assert_vxlan_source(self, packet, expected):
+        original_checksum = packet[UDP].chksum
+        self.assertEqual(VXLAN(bytes(packet[UDP].payload))[Ether].src, expected)
+        if original_checksum:
+            del packet[UDP].chksum
+            self.assertEqual(Ether(bytes(packet))[UDP].chksum, original_checksum)
+
+    def test_rewrite_matches_inner_prefixes_and_vni(self):
+        self.bridge(self.pgs[:2])
+        for outer_ip6 in (False, True):
+            self.add_listener(outer_ip6)
+
+        rules = [self.rewrite_rule(), self.rewrite_rule(ipv6=True),
+                 self.rule(), self.rule(ipv6=True)]
+        acl = self.acl(rules)
+        self.bind(self.pgs[1], acl, ingress=False)
+        ext = self.ext_of(acl)
+        self.assertEqual(ext.tunnel_vni, 0x12340)
+        self.assertEqual(ext.tunnel_vni_mask, 0xFFFFF0)
+        self.assertEqual(str(ext.inner_src_mac), self.rewrite_mac)
+
+        for hashed in (True, False):
+            self.cli(f"set acl-plugin use-hash-acl-matching {int(hashed)}")
+            for outer_ip6 in (False, True):
+                for inner_ip6 in (False, True):
+                    packet = self.vxlan_packet(outer_ip6, inner_ip6)
+                    captured = self.check_lookup(acl, int(inner_ip6), packet, hashed)
+                    self.assert_vxlan_source(captured[0], self.rewrite_mac)
+
+                for packet in (
+                    self.vxlan_packet(outer_ip6, vni=0x12350),
+                    self.vxlan_packet(outer_ip6, inner_dst="10.3.0.1"),
+                    self.vxlan_packet(outer_ip6, dport=self.port + 1),
+                ):
+                    captured = self.check_lookup(acl, 2 + int(outer_ip6), packet, hashed)
+                    self.assert_vxlan_source(captured[0], self.original_mac)
+
+        packet = self.vxlan_packet(False, udp_checksum=0)
+        captured = self.transmit(packet)[0]
+        self.assert_vxlan_source(captured, self.rewrite_mac)
+        self.assertEqual(captured[UDP].chksum, 0)
+
+        # A higher-priority native rule still wins over the inner match.
+        self.acl([self.rule(action=0), *rules], index=acl)
+        for hashed in (True, False):
+            self.cli(f"set acl-plugin use-hash-acl-matching {int(hashed)}")
+            self.check_lookup(acl, 0, self.vxlan_packet(False), hashed, expect=0)
+
+    def test_rewrite_rule_validation(self):
+        rule = self.rewrite_rule()
+        acl = self.acl([rule])
+        reply = self.api.acl_interface_set_acl_list(
+            sw_if_index=self.pgs[0], n_input=1, count=1, acls=[acl])
+        self.assertEqual(reply.retval, VNET_API_ERROR_UNSUPPORTED)
+
+        self.bind(self.pgs[1], acl, ingress=False)
+        self.assertEqual(self.add_replace([rule, self.rule(action=2)], acl).retval,
+                         VNET_API_ERROR_UNSUPPORTED)
+
+        for kwargs in (dict(tunnel_vni_mask=0x1000000), dict(tunnel_vni=0x1000000)):
+            invalid = dict(rule, ext=dict(rule["ext"], **kwargs))
+            self.assertEqual(self.add_replace([invalid], acl).retval,
+                             VNET_API_ERROR_INVALID_VALUE)
+
+        invalid = dict(rule, rule=dict(rule["rule"], proto=17))
+        self.assertEqual(self.add_replace([invalid], acl).retval,
+                         VNET_API_ERROR_UNSUPPORTED)
+        self.assertEqual(self.ext_of(acl).tunnel_vni, 0x12340)
 
 
 @unittest.skipIf("acl" in config.excluded_plugins, "Exclude ACL plugin tests")
