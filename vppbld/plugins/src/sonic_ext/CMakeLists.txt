@@ -48,6 +48,7 @@ add_vpp_plugin(sonic_ext
   ip6_loopback_node.c
   tunnel_encap_ttl_node.c
   tunnel_api.c
+  vxlan_api.c
   subnet_decap.c
   subnet_decap_api.c
   subnet_decap_node.c
@@ -68,6 +69,7 @@ add_vpp_plugin(sonic_ext
   sonic_ext_trim.api
   sonic_ext_macsec.api
   sonic_ext_tunnel.api
+  sonic_ext_vxlan.api
   sonic_ext_subnet_decap.api
   sonic_ext_acl.api
   sonic_ext_isolation.api

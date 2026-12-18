@@ -1,0 +1,86 @@
+Subject: [PATCH] vxlan: allow a switch-wide UDP source port range
+
+diff --git a/src/plugins/vxlan/encap.c b/src/plugins/vxlan/encap.c
+index 475239d..0f82b6d 100644
+--- a/src/plugins/vxlan/encap.c
++++ b/src/plugins/vxlan/encap.c
+@@ -101,6 +101,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+ {
+   u32 n_left_from, next_index, *from, *to_next;
+   vxlan_main_t *vxm = &vxlan_main;
++  u32 sport_config = clib_atomic_load_relax_n (&vxm->udp_src_port_config);
++  u16 sport_base = (u16) sport_config;
++  u16 sport_hash_mask = sport_config >> 16;
+   vnet_main_t *vnm = vxm->vnet_main;
+   vnet_interface_main_t *im = &vnm->interface_main;
+   vlib_combined_counter_main_t *tx_counter =
+@@ -271,9 +274,9 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 
+ 	  /* Fix UDP length  and set source port */
+ 	  udp0->length = payload_l0;
+-	  udp0->src_port = flow_hash0;
++	  udp0->src_port = sport_base | (flow_hash0 & sport_hash_mask);
+ 	  udp1->length = payload_l1;
+-	  udp1->src_port = flow_hash1;
++	  udp1->src_port = sport_base | (flow_hash1 & sport_hash_mask);
+ 
+ 	  if (b0->flags & VNET_BUFFER_F_OFFLOAD)
+ 	    {
+@@ -450,7 +453,7 @@ vxlan_encap_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+ 
+ 	  /* Fix UDP length  and set source port */
+ 	  udp0->length = payload_l0;
+-	  udp0->src_port = flow_hash0;
++	  udp0->src_port = sport_base | (flow_hash0 & sport_hash_mask);
+ 
+ 	  if (b0->flags & VNET_BUFFER_F_OFFLOAD)
+ 	    {
+diff --git a/src/plugins/vxlan/vxlan.c b/src/plugins/vxlan/vxlan.c
+index a10dcda..aaf156a 100644
+--- a/src/plugins/vxlan/vxlan.c
++++ b/src/plugins/vxlan/vxlan.c
+@@ -35,7 +35,25 @@
+  */
+ 
+ 
+-__clib_export vxlan_main_t vxlan_main;
++__clib_export vxlan_main_t vxlan_main = {
++  .udp_src_port_config = 0xffff0000,
++};
++
++__clib_export int
++vxlan_set_udp_src_port_range (u8 enable, u16 base, u8 mask_bits)
++{
++  if (mask_bits > 16)
++    return VNET_API_ERROR_INVALID_VALUE;
++
++  /* The configured low bits come from the hash. In default mode the full
++   * existing 16-bit source-port hash is used. */
++  u16 hash_mask = enable ? (1u << mask_bits) - 1 : 0xffff;
++  u16 fixed_bits = enable ? base & ~hash_mask : 0;
++  u32 config = ((u32) clib_host_to_net_u16 (hash_mask) << 16) |
++	       clib_host_to_net_u16 (fixed_bits);
++  clib_atomic_store_relax_n (&vxlan_main.udp_src_port_config, config);
++  return 0;
++}
+ 
+ static u32
+ vxlan_eth_flag_change (vnet_main_t *vnm, vnet_hw_interface_t *hi, u32 flags)
+diff --git a/src/plugins/vxlan/vxlan.h b/src/plugins/vxlan/vxlan.h
+index 3d4b323..b21a559 100644
+--- a/src/plugins/vxlan/vxlan.h
++++ b/src/plugins/vxlan/vxlan.h
+@@ -188,9 +188,13 @@ typedef struct
+   /* cache for last 8 vxlan tunnel */
+   vtep4_cache_t vtep4_u512;
+ 
++  /* UDP source port base (low 16 bits) and hash mask (high 16 bits),
++   * both in network byte order. Published together to the workers. */
++  u32 udp_src_port_config;
+ } vxlan_main_t;
+ 
+ extern vxlan_main_t vxlan_main;
++int vxlan_set_udp_src_port_range (u8 enable, u16 base, u8 mask_bits);
+ 
+ extern vlib_node_registration_t vxlan4_input_node;
+ extern vlib_node_registration_t vxlan6_input_node;
