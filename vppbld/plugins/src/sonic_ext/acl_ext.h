@@ -15,7 +15,8 @@
 
 /*
  * SONiC ACL rule extensions on top of the ACL plugin's rule extension hooks
- * (plugins/acl/acl_ext.h): ingress port, outer VLAN and Everflow mirror.
+ * (plugins/acl/acl_ext.h): ingress port, outer VLAN, DSCP and Everflow
+ * mirror.
  * Each extended rule owns one entry of sonic_ext_main.acl_exts; the ACL
  * plugin stores the entry index in the rule and hands it back to release ()
  * when the rule goes away.
@@ -32,8 +33,10 @@
 #define SONIC_ACL_F_IN_PORT	 (1 << 0)
 #define SONIC_ACL_F_OUTER_VLAN (1 << 1)
 #define SONIC_ACL_F_MIRROR	 (1 << 2)
+#define SONIC_ACL_F_DSCP	 (1 << 3)
 #define SONIC_ACL_F_ALL                                                     \
-  (SONIC_ACL_F_IN_PORT | SONIC_ACL_F_OUTER_VLAN | SONIC_ACL_F_MIRROR)
+  (SONIC_ACL_F_IN_PORT | SONIC_ACL_F_OUTER_VLAN | SONIC_ACL_F_MIRROR |       \
+   SONIC_ACL_F_DSCP)
 
 /* sonic_acl_ext_entry_t.mirror_flags: the API enum sonic_acl_mirror_flags */
 #define SONIC_ACL_MIRROR_DEFERRED (1 << 0)
@@ -41,6 +44,7 @@
 /* Per-packet fields (acl_ext_rule_t.ext_fields, sonic_acl_ext_pkt_t.valid) */
 #define SONIC_ACL_FIELD_RX_PORT	   (1 << 0)
 #define SONIC_ACL_FIELD_OUTER_VLAN (1 << 1)
+#define SONIC_ACL_FIELD_DSCP	   (1 << 2)
 
 typedef struct
 {
@@ -50,6 +54,8 @@ typedef struct
   u16 outer_vlan_id_mask;
   u32 mirror_sw_if_index;
   u32 mirror_flags; /* SONIC_ACL_MIRROR_* */
+  u8 dscp;	    /* already masked */
+  u8 dscp_mask;
 } sonic_acl_ext_entry_t;
 
 /* Overlay of acl_ext_pkt_t: fixed slots, valid only under their bit */
@@ -65,7 +71,10 @@ typedef struct
   /* SONIC_ACL_FIELD_OUTER_VLAN */
   u16 outer_vlan_id;
 
-  u8 spare[50];
+  /* SONIC_ACL_FIELD_DSCP */
+  u8 dscp;
+
+  u8 spare[49];
 } sonic_acl_ext_pkt_t;
 
 STATIC_ASSERT (sizeof (sonic_acl_ext_pkt_t) == sizeof (acl_ext_pkt_t),
