@@ -8,7 +8,8 @@ rules and register callbacks that the ACL plugin invokes at fixed points:
   read per-packet extension fields. The result lives in a per-worker,
   cache-line sized acl_ext_pkt_t array next to the 5-tuples.
 - match (): per candidate rule, in both the hash collision verifier and the
-  linear matcher.
+  linear matcher. A rule can delegate its entire match to the owner,
+  including the choice of fields used as its hash key.
 - action (): on the winning rule after a rule lookup; returns the final
   action and may clone or modify the packet.
 - hash_mask () / hash_fill (): add native key bits, or bits borrowed from
@@ -39,7 +40,7 @@ index 1bb60d94f..a91731c29 100644
    public_inlines.h
    types.h
 diff --git a/src/plugins/acl/acl.c b/src/plugins/acl/acl.c
-index 6724f503b..6f46b66c3 100644
+index 6724f503b..12ac5c5b8 100644
 --- a/src/plugins/acl/acl.c
 +++ b/src/plugins/acl/acl.c
 @@ -177,6 +177,8 @@ acl_print_acl_x (acl_vector_print_func_t vpr, vlib_main_t * vm,
@@ -158,19 +159,22 @@ index 6724f503b..6f46b66c3 100644
  
    tag_len = clib_strnlen ((const char *) tag, sizeof (a->tag));
    if (tag_len == sizeof (a->tag))
-@@ -334,6 +423,11 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+@@ -334,6 +423,14 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
        if (ntohs (rules[i].dstport_or_icmpcode_first) >
  	  ntohs (rules[i].dstport_or_icmpcode_last))
  	return VNET_API_ERROR_INVALID_VALUE_2;
 +      if (ext && ext[i].ext_index != ~0 && !am->ext_registered)
 +	return VNET_API_ERROR_FEATURE_DISABLED;
++      if (ext && (ext[i].ext_flags & ACL_EXT_F_MATCH_ONLY) &&
++	  !(ext[i].ext_flags & ACL_EXT_F_MATCH))
++	return VNET_API_ERROR_INVALID_VALUE;
 +      if (ext && ext[i].ext_index == ~0 &&
 +	  (ext[i].ext_flags || ext[i].ext_fields))
 +	return VNET_API_ERROR_INVALID_VALUE;
      }
  
    if (*acl_list_index != ~0)
-@@ -376,6 +470,32 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+@@ -376,6 +473,32 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
        r->dst_port_or_code_last = ntohs (rules[i].dstport_or_icmpcode_last);
        r->tcp_flags_value = rules[i].tcp_flags_value;
        r->tcp_flags_mask = rules[i].tcp_flags_mask;
@@ -203,7 +207,7 @@ index 6724f503b..6f46b66c3 100644
      }
  
    if (~0 == *acl_list_index)
-@@ -391,9 +511,18 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+@@ -391,9 +514,18 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
        a = am->acls + *acl_list_index;
        /* Get rid of the old rules */
        if (a->rules)
@@ -223,7 +227,7 @@ index 6724f503b..6f46b66c3 100644
    memcpy (a->tag, tag, tag_len + 1);
    if (am->trace_acl > 255)
      warning_acl_print_acl (am->vlib_main, am, *acl_list_index);
-@@ -407,6 +536,13 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
+@@ -407,6 +539,13 @@ acl_add_list (u32 count, vl_api_acl_rule_t rules[],
    return 0;
  }
  
@@ -237,7 +241,7 @@ index 6724f503b..6f46b66c3 100644
  static int
  acl_is_used_by (u32 acl_index, u32 ** foo_index_vec_by_acl)
  {
-@@ -441,7 +577,11 @@ acl_del_list (u32 acl_list_index)
+@@ -441,7 +580,11 @@ acl_del_list (u32 acl_list_index)
    /* now we can delete the ACL itself */
    a = pool_elt_at_index (am->acls, acl_list_index);
    if (a->rules)
@@ -250,7 +254,7 @@ index 6724f503b..6f46b66c3 100644
    pool_put (am->acls, a);
    /* acl_list_index is now free, notify the lookup contexts */
    acl_plugin_lookup_context_notify_acl_change (acl_list_index);
-@@ -644,6 +784,10 @@ acl_interface_set_inout_acl_list (acl_main_t * am, u32 sw_if_index,
+@@ -644,6 +787,10 @@ acl_interface_set_inout_acl_list (acl_main_t * am, u32 sw_if_index,
      seen_acl_bitmap = clib_bitmap_set (seen_acl_bitmap, *pacln, 1);
    }
  
@@ -261,7 +265,7 @@ index 6724f503b..6f46b66c3 100644
  
    u32 **pinout_lc_index_by_sw_if_index =
      is_input ? &am->input_lc_index_by_sw_if_index : &am->
-@@ -1880,13 +2024,23 @@ static void
+@@ -1880,13 +2027,23 @@ static void
  	    else
  	      vec_add1 (out_acl_vec, clib_net_to_host_u32 (mp->acls[i]));
  
@@ -292,7 +296,7 @@ index 6724f503b..6f46b66c3 100644
  	  vec_free (in_acl_vec);
  	  vec_free (out_acl_vec);
  	}
-@@ -1914,6 +2068,42 @@ copy_acl_rule_to_api_rule (vl_api_acl_rule_t * api_rule, acl_rule_t * r)
+@@ -1914,6 +2071,42 @@ copy_acl_rule_to_api_rule (vl_api_acl_rule_t * api_rule, acl_rule_t * r)
    api_rule->tcp_flags_value = r->tcp_flags_value;
  }
  
@@ -390,10 +394,10 @@ index 98ed735ef..f9f88cdcf 100644
  #endif
 diff --git a/src/plugins/acl/acl_ext.h b/src/plugins/acl/acl_ext.h
 new file mode 100644
-index 000000000..c0bf50110
+index 000000000..99e3418eb
 --- /dev/null
 +++ b/src/plugins/acl/acl_ext.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,116 @@
 +/*
 + * SPDX-License-Identifier: Apache-2.0
 + *
@@ -437,6 +441,8 @@ index 000000000..c0bf50110
 +#define ACL_EXT_F_ACTION     (1 << 1) /* post-match action: action () */
 +#define ACL_EXT_F_HASH	     (1 << 2) /* hash key bits: hash_mask () */
 +#define ACL_EXT_F_NO_REFLECT (1 << 3) /* never in a context with reflect */
++/* With MATCH, use the owner match and hash keys in place of the native tuple. */
++#define ACL_EXT_F_MATCH_ONLY (1 << 4)
 +
 +/* acl_ext_pkt_t.acl_flags, read by the ACL plugin */
 +/* The hash key can't express this packet's qualifiers; use linear matching */
@@ -723,7 +729,7 @@ index 699df7923..e84fd41bd 100644
  } acl_fa_per_worker_data_t;
  
 diff --git a/src/plugins/acl/hash_lookup.c b/src/plugins/acl/hash_lookup.c
-index 3f6fce060..54e38abb9 100644
+index 3f6fce060..3e49975c7 100644
 --- a/src/plugins/acl/hash_lookup.c
 +++ b/src/plugins/acl/hash_lookup.c
 @@ -84,15 +84,13 @@ first_mask_contains_second_mask(int is_ip6, fa_5tuple_t * mask1, fa_5tuple_t * m
@@ -824,10 +830,38 @@ index 3f6fce060..54e38abb9 100644
  }
  
  static void
-@@ -1055,8 +1059,27 @@ void hash_acl_add(acl_main_t *am, int acl_index)
-     ace_info.ace_index = i;
+@@ -678,7 +682,7 @@ hash_acl_apply(acl_main_t *am, u32 lc_index, int acl_index, u32 acl_position)
+      */
+     vec_resize((*applied_hash_aces), 1);
  
-     make_mask_and_match_from_rule(&mask, &acl_rules[i], &ace_info);
+-    int is_ip6 = ha->rules[i].match.pkt.is_ip6;
++    int is_ip6 = am->acls[acl_index].rules[ha->rules[i].ace_index].is_ipv6;
+     u32 new_index = base_offset + i;
+     applied_hash_ace_entry_t *pae = vec_elt_at_index((*applied_hash_aces), new_index);
+     pae->acl_index = acl_index;
+@@ -962,7 +966,6 @@ make_mask_and_match_from_rule(fa_5tuple_t *mask, acl_rule_t *r, hash_ace_info_t
+ {
+   clib_memset(mask, 0, sizeof(*mask));
+   clib_memset(&hi->match, 0, sizeof(hi->match));
+-  hi->action = r->is_permit;
+ 
+   /* we will need to be matching based on lc_index and mask_type_index when applied */
+   mask->pkt.lc_index = ~0;
+@@ -1053,10 +1056,37 @@ void hash_acl_add(acl_main_t *am, int acl_index)
+     clib_memset(&ace_info, 0, sizeof(ace_info));
+     ace_info.acl_index = acl_index;
+     ace_info.ace_index = i;
++    ace_info.action = acl_rules[i].is_permit;
+ 
+-    make_mask_and_match_from_rule(&mask, &acl_rules[i], &ace_info);
++    if (PREDICT_FALSE (acl_rules[i].ext_flags & ACL_EXT_F_MATCH_ONLY))
++      {
++        clib_memset (&mask, 0, sizeof (mask));
++        mask.pkt.lc_index = ~0;
++        mask.pkt.mask_type_index_lsb = ~0;
++      }
++    else
++      make_mask_and_match_from_rule(&mask, &acl_rules[i], &ace_info);
 +    u16 ext_layout = 0;
 +    if (PREDICT_FALSE (acl_rules[i].ext_flags & ACL_EXT_F_HASH) &&
 +        am->ext_registered)
@@ -853,7 +887,7 @@ index 3f6fce060..54e38abb9 100644
      /* assign the mask type index for matching itself */
      ace_info.match.pkt.mask_type_index_lsb = ace_info.base_mask_type_index;
      DBG("ACE: %d mask_type_index: %d", i, ace_info.base_mask_type_index);
-@@ -1130,10 +1153,13 @@ acl_plugin_show_tables_mask_type (void)
+@@ -1130,10 +1160,13 @@ acl_plugin_show_tables_mask_type (void)
    vlib_cli_output (vm, "Mask-type entries:");
      pool_foreach (mte, am->ace_mask_type_pool)
       {
@@ -869,7 +903,7 @@ index 3f6fce060..54e38abb9 100644
      }
  }
  
-@@ -1502,7 +1528,10 @@ split_partition(acl_main_t *am, u32 first_index,
+@@ -1502,7 +1535,10 @@ split_partition(acl_main_t *am, u32 first_index,
  	}
  
  	min_tuple->pkt.is_nonfirst_fragment = 0;
@@ -973,7 +1007,7 @@ index 4ff8a9dd9..240fe6b25 100644
  
  void acl_plugin_lookup_context_notify_acl_change(u32 acl_num);
 diff --git a/src/plugins/acl/public_inlines.h b/src/plugins/acl/public_inlines.h
-index a70e88025..8a4b347b3 100644
+index a70e88025..084b41f29 100644
 --- a/src/plugins/acl/public_inlines.h
 +++ b/src/plugins/acl/public_inlines.h
 @@ -276,6 +276,19 @@ fa_acl_match_port (u16 port, u16 port_first, u16 port_last, int is_ip6)
@@ -996,7 +1030,20 @@ index a70e88025..8a4b347b3 100644
  always_inline int
  single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tuple,
  		  int is_ip6, u8 * r_action, u32 * r_acl_match_p,
-@@ -318,6 +331,10 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
+@@ -298,6 +311,12 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
+   for (i = 0; i < vec_len(acl_rules); i++)
+     {
+       r = &acl_rules[i];
++      if (PREDICT_FALSE (r->ext_flags & ACL_EXT_F_MATCH_ONLY))
++        {
++          if (!acl_ext_rule_match (am, r, pkt_5tuple))
++            continue;
++          goto rule_matched;
++        }
+       if (is_ip6 != r->is_ipv6)
+ 	{
+ 	  continue;
+@@ -318,6 +337,10 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
  	continue;
        }
  
@@ -1007,7 +1054,15 @@ index a70e88025..8a4b347b3 100644
        if (r->proto)
  	{
  	  if (pkt_5tuple->l4.proto != r->proto)
-@@ -589,6 +606,18 @@ multi_acl_match_get_applied_ace_index (acl_main_t * am, int is_ip6, fa_5tuple_t
+@@ -374,6 +397,7 @@ single_acl_match_5tuple (acl_main_t * am, u32 acl_index, fa_5tuple_t * pkt_5tupl
+ 		  r->tcp_flags_value))
+ 	    continue;
+ 	}
++    rule_matched:
+       /* everything matches! */
+ #ifdef FA_NODE_VERBOSE_DEBUG
+       clib_warning ("ACL_FA_NODE_DBG acl %d rule %d FULL-MATCH, action %d",
+@@ -589,6 +613,18 @@ multi_acl_match_get_applied_ace_index (acl_main_t * am, int is_ip6, fa_5tuple_t
        tmp_pkt.mask_type_index_lsb = mask_type_index;
        kv_key->pkt.as_u64 = tmp_pkt.as_u64;
  
@@ -1026,18 +1081,19 @@ index a70e88025..8a4b347b3 100644
        int res =
  	clib_bihash_search_inline_2_48_8 (&am->acl_lookup_hash, &kv, &result);
  
-@@ -606,7 +635,9 @@ multi_acl_match_get_applied_ace_index (acl_main_t * am, int is_ip6, fa_5tuple_t
+@@ -606,7 +642,10 @@ multi_acl_match_get_applied_ace_index (acl_main_t * am, int is_ip6, fa_5tuple_t
  		{
  		  continue;
  		}
 -	      if (single_rule_match_5tuple (&crs[i].rule, is_ip6, match))
-+	      if (single_rule_match_5tuple (&crs[i].rule, is_ip6, match) &&
++	      if ((crs[i].rule.ext_flags & ACL_EXT_F_MATCH_ONLY ||
++		   single_rule_match_5tuple (&crs[i].rule, is_ip6, match)) &&
 +		  (PREDICT_TRUE (!(crs[i].rule.ext_flags & ACL_EXT_F_MATCH)) ||
 +		   acl_ext_rule_match (am, &crs[i].rule, match)))
  		{
  		  curr_match_index = crs[i].applied_entry_index;
  		}
-@@ -652,12 +683,14 @@ acl_plugin_match_5tuple_inline (void *p_acl_main, u32 lc_index,
+@@ -652,12 +691,14 @@ acl_plugin_match_5tuple_inline (void *p_acl_main, u32 lc_index,
    fa_5tuple_t * pkt_5tuple_internal = (fa_5tuple_t *)pkt_5tuple;
    pkt_5tuple_internal->pkt.lc_index = lc_index;
    if (PREDICT_TRUE(am->use_hash_acl_matching)) {
@@ -1054,7 +1110,7 @@ index a70e88025..8a4b347b3 100644
         */
        return linear_multi_acl_match_5tuple(p_acl_main, lc_index, pkt_5tuple_internal, is_ip6, r_action,
                                   r_acl_pos_p, r_acl_match_p, r_rule_match_p, trace_bitmap);
-@@ -687,12 +720,14 @@ acl_plugin_match_5tuple_inline_and_count (void *p_acl_main, u32 lc_index,
+@@ -687,12 +728,14 @@ acl_plugin_match_5tuple_inline_and_count (void *p_acl_main, u32 lc_index,
    fa_5tuple_t * pkt_5tuple_internal = (fa_5tuple_t *)pkt_5tuple;
    pkt_5tuple_internal->pkt.lc_index = lc_index;
    if (PREDICT_TRUE(am->use_hash_acl_matching)) {

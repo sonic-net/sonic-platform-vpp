@@ -18,15 +18,17 @@
 
     sonic_acl_add_replace creates or replaces an ACL like upstream
     acl_add_replace, with an optional SONiC extension per rule: ingress-port
-    and outer-VLAN qualifiers, and the Everflow mirror action. The rules are
-    stored by the ACL plugin through its rule extension hooks, so binding
+    and outer-VLAN qualifiers, Everflow mirroring, and VXLAN inner source MAC
+    rewriting. The ACL plugin stores the rules through its extension hooks,
+    so binding
     (acl_interface_set_acl_list), deletion (acl_del) and acl_dump stay
     upstream.
 */
 
-option version = "1.0.0";
+option version = "2.0.0";
 
 import "vnet/interface_types.api";
+import "vnet/ethernet/ethernet_types.api";
 import "plugins/acl/acl_types.api";
 
 enumflag sonic_acl_ext_flags : u32
@@ -39,6 +41,10 @@ enumflag sonic_acl_ext_flags : u32
   SONIC_ACL_EXT_OUTER_VLAN = 0x2,
   /* clone matching packets to mirror_sw_if_index; is_permit must be 1 */
   SONIC_ACL_EXT_MIRROR = 0x4,
+  /* Rewrite the inner source MAC on a VXLAN packet. Egress bindings and
+     permit rules only. The rule's IP prefixes refer to the inner addresses.
+     Neither L4 qualifiers nor other SONiC extension flags may be used. */
+  SONIC_ACL_EXT_SET_INNER_SRC_MAC = 0x8,
 };
 
 enumflag sonic_acl_mirror_flags : u32
@@ -55,6 +61,9 @@ enumflag sonic_acl_mirror_flags : u32
     @param outer_vlan_id_mask - SONIC_ACL_EXT_OUTER_VLAN VLAN ID mask
     @param mirror_sw_if_index - SONIC_ACL_EXT_MIRROR destination
     @param mirror_flags - SONIC_ACL_EXT_MIRROR flags
+    @param tunnel_vni - VXLAN VNI to match (24 bits)
+    @param tunnel_vni_mask - VXLAN VNI mask (24 bits); zero matches any VNI
+    @param inner_src_mac - replacement source MAC of the inner Ethernet frame
 */
 typedef sonic_acl_ext
 {
@@ -64,6 +73,9 @@ typedef sonic_acl_ext
   u16 outer_vlan_id_mask;
   vl_api_interface_index_t mirror_sw_if_index;
   vl_api_sonic_acl_mirror_flags_t mirror_flags;
+  u32 tunnel_vni;
+  u32 tunnel_vni_mask;
+  vl_api_mac_address_t inner_src_mac;
 };
 
 typedef sonic_acl_rule

@@ -15,7 +15,8 @@
 
 /*
  * SONiC ACL rule extensions on top of the ACL plugin's rule extension hooks
- * (plugins/acl/acl_ext.h): ingress port, outer VLAN and Everflow mirror.
+ * (plugins/acl/acl_ext.h): ingress port, outer VLAN, Everflow mirror and
+ * VXLAN inner source MAC rewrite.
  * Each extended rule owns one entry of sonic_ext_main.acl_exts; the ACL
  * plugin stores the entry index in the rule and hands it back to release ()
  * when the rule goes away.
@@ -29,11 +30,15 @@
 #include <plugins/acl/acl_ext.h>
 
 /* sonic_acl_ext_entry_t.flags: the API enum sonic_acl_ext_flags values */
-#define SONIC_ACL_F_IN_PORT	 (1 << 0)
-#define SONIC_ACL_F_OUTER_VLAN (1 << 1)
-#define SONIC_ACL_F_MIRROR	 (1 << 2)
-#define SONIC_ACL_F_ALL                                                     \
-  (SONIC_ACL_F_IN_PORT | SONIC_ACL_F_OUTER_VLAN | SONIC_ACL_F_MIRROR)
+#define SONIC_ACL_F_IN_PORT	      (1 << 0)
+#define SONIC_ACL_F_OUTER_VLAN	      (1 << 1)
+#define SONIC_ACL_F_MIRROR	      (1 << 2)
+#define SONIC_ACL_F_SET_INNER_SRC_MAC (1 << 3)
+#define SONIC_ACL_F_ALL                                                                            \
+  (SONIC_ACL_F_IN_PORT | SONIC_ACL_F_OUTER_VLAN | SONIC_ACL_F_MIRROR |                             \
+   SONIC_ACL_F_SET_INNER_SRC_MAC)
+
+#define SONIC_ACL_VXLAN_VNI_MASK 0xffffffU
 
 /* sonic_acl_ext_entry_t.mirror_flags: the API enum sonic_acl_mirror_flags */
 #define SONIC_ACL_MIRROR_DEFERRED (1 << 0)
@@ -41,6 +46,7 @@
 /* Per-packet fields (acl_ext_rule_t.ext_fields, sonic_acl_ext_pkt_t.valid) */
 #define SONIC_ACL_FIELD_RX_PORT	   (1 << 0)
 #define SONIC_ACL_FIELD_OUTER_VLAN (1 << 1)
+#define SONIC_ACL_FIELD_VXLAN	   (1 << 2)
 
 typedef struct
 {
@@ -50,6 +56,14 @@ typedef struct
   u16 outer_vlan_id_mask;
   u32 mirror_sw_if_index;
   u32 mirror_flags; /* SONIC_ACL_MIRROR_* */
+
+  /* VXLAN inner address values and masks, in packet byte order. */
+  ip46_address_t inner_addr[2];
+  ip46_address_t inner_mask[2];
+  u32 tunnel_vni;
+  u32 tunnel_vni_mask;
+  u8 inner_src_mac[6];
+  u8 inner_is_ip6;
 } sonic_acl_ext_entry_t;
 
 /* Overlay of acl_ext_pkt_t: fixed slots, valid only under their bit */
@@ -65,7 +79,14 @@ typedef struct
   /* SONIC_ACL_FIELD_OUTER_VLAN */
   u16 outer_vlan_id;
 
-  u8 spare[50];
+  /* SONIC_ACL_FIELD_VXLAN; offsets are relative to current_data. */
+  u16 vxlan_udp_offset;
+  u16 vxlan_inner_l2_offset;
+  u8 inner_is_ip6;
+  u32 tunnel_vni;
+  ip46_address_t inner_addr[2];
+
+  u8 spare[8];
 } sonic_acl_ext_pkt_t;
 
 STATIC_ASSERT (sizeof (sonic_acl_ext_pkt_t) == sizeof (acl_ext_pkt_t),
@@ -88,8 +109,7 @@ int sonic_acl_ext_validate (const sonic_acl_ext_entry_t *e, u8 is_permit);
 
 /* Allocate an entry for e and fill the ACL plugin's rule extension; e with
  * no flags yields { ~0, 0, 0 }. */
-void sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e,
-			   acl_ext_rule_t *ext);
+void sonic_acl_ext_attach (const sonic_acl_ext_entry_t *e, acl_ext_rule_t *ext);
 
 /* Free an entry allocated by sonic_acl_ext_attach () that the ACL plugin
  * didn't take. */
