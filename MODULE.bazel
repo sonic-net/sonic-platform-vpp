@@ -1,0 +1,18 @@
+module(
+    name = "sonic-platform-vpp",
+    version = "0.1.0",
+    bazel_compatibility = [">=8.5.1", "<=8.5.1"],
+)
+
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
+bazel_dep(name = "rules_shell", version = "0.6.1")
+bazel_dep(name = "tar.bzl", version = "0.10.5.sonic.2")
+bazel_dep(
+    name = "sonic-build-infra",
+    version = "0.0.46-be56281eb6c0a868f663ca0167e12c95d014e108",
+    repo_name = "sonic_build_infra",
+)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(python_version = "3.13")

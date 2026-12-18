@@ -1,0 +1,100 @@
+load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("@sonic_build_infra//python:site_packages.bzl", "site_packages")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["setup.py"])
+
+_VPP_CFGD_SRCS = [
+    "vppcfgd/__init__.py",
+    "vppcfgd/__main__.py",
+    "vppcfgd/config.py",
+    "vppcfgd/directory.py",
+    "vppcfgd/log.py",
+    "vppcfgd/main.py",
+    "vppcfgd/manager.py",
+    "vppcfgd/managers_vppcfg.py",
+    "vppcfgd/runner.py",
+    "vppcfgd/template.py",
+    "vppcfgd/utils.py",
+    "vppcfgd/vars.py",
+    "vppcfgd/vpp.py",
+]
+
+py_library(
+    name = "vppcfgd",
+    srcs = _VPP_CFGD_SRCS,
+    imports = ["."],
+)
+
+py_package(
+    name = "package_contents",
+    packages = ["platform.mkrules.src.sonic-vppcfgd.vppcfgd"],
+    deps = [":vppcfgd"],
+)
+
+py_wheel(
+    name = "sonic_vppcfgd.wheel",
+    author = "Shashidhar Patil",
+    author_email = "shaship@cisco.com",
+    distribution = "sonic-vppcfgd",
+    entry_points = {
+        "console_scripts": [
+            "vppcfgd = vppcfgd.main:main",
+        ],
+    },
+    homepage = "https://github.com/sonic-net/sonic-platform-vpp",
+    python_tag = "py3",
+    requires = [
+        "jinja2>=2.10",
+        "pyyaml>=5.4.1",
+    ],
+    strip_path_prefixes = ["platform/mkrules/src/sonic-vppcfgd"],
+    summary = "Utility to configure vpp startup config based on vpp cfg in config_db",
+    version = "1.0",
+    deps = [":package_contents"],
+)
+
+site_packages(
+    name = "sonic_vppcfgd.runtime",
+    author = "Shashidhar Patil",
+    author_email = "shaship@cisco.com",
+    data_prefix = "/usr/local",
+    distribution = "sonic-vppcfgd",
+    entry_points = {
+        "console_scripts": [
+            "vppcfgd = vppcfgd.main:main",
+        ],
+    },
+    files = {src: src for src in _VPP_CFGD_SRCS},
+    headers = "/usr/local/include",
+    homepage = "https://github.com/sonic-net/sonic-platform-vpp",
+    interpreter = "/usr/bin/python3",
+    python_tag = "py3",
+    regular_file_mode = "0644",
+    requires = [
+        "jinja2>=2.10",
+        "pyyaml>=5.4.1",
+    ],
+    scripts = "/usr/local/bin",
+    site_packages = "/usr/local/lib/python3.13/dist-packages",
+    summary = "Utility to configure vpp startup config based on vpp cfg in config_db",
+    version = "1.0",
+)
+
+filegroup(
+    name = "sonic_vppcfgd.runtime_metadata",
+    srcs = [":sonic_vppcfgd.runtime"],
+    output_group = "metadata",
+)
+
+py_test(
+    name = "wheel_and_unit_test",
+    srcs = ["bazel_vppcfgd_test.py"],
+    args = ["$(rootpath :sonic_vppcfgd.wheel)"],
+    data = [":sonic_vppcfgd.wheel"],
+    main = "bazel_vppcfgd_test.py",
+    deps = [":vppcfgd"],
+)

@@ -1,0 +1,63 @@
+name: Bazel
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  component:
+    name: Component (AMD64)
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie-20260918@sha256:d5ce19d4736f0ebbacd686d1040271a5aeb0cc920f5990c1bfae1717627f0674
+      options: --init
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install host build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            binutils ca-certificates curl git python3 tar
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configure Git for the container checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+        with:
+          bazelisk-version: 1.29.0
+          bazelisk-cache: true
+          repository-cache: true
+          disk-cache: ${{ github.workflow }}-AMD64
+          cache-version: "8.5.1"
+
+      - name: Verify clean checkout without generated lock
+        run: |
+          test -z "$(git ls-files -- MODULE.bazel.lock)"
+          test ! -e MODULE.bazel.lock
+
+      - name: Build platform-modules-vpp and sonic-vppcfgd artifacts
+        run: >-
+          bazel build --jobs=4 --lockfile_mode=update
+          //sonic-platform-modules-vpp:runtime
+          //sonic-platform-modules-vpp:runtime_metadata
+          //sonic-platform-modules-vpp:deb
+          //platform/mkrules/src/sonic-vppcfgd:sonic_vppcfgd.wheel
+          //platform/mkrules/src/sonic-vppcfgd:sonic_vppcfgd.runtime
+
+      - name: Run Bazel component tests
+        run: >-
+          bazel test --jobs=4 --lockfile_mode=update
+          --nocache_test_results --test_output=errors
+          //sonic-platform-modules-vpp:deb_test
+          //platform/mkrules/src/sonic-vppcfgd:wheel_and_unit_test
