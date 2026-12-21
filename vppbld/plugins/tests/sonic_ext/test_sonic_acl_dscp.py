@@ -8,11 +8,12 @@ participates. A zero mask matches any DSCP, as if the flag were clear.
 """
 
 import os
+import re
 import unittest
 
 from scapy.layers.inet import IP, UDP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment
-from scapy.layers.l2 import Ether
+from scapy.layers.l2 import Dot1Q, Ether
 from scapy.packet import Raw
 
 from asfframework import VppTestRunner
@@ -55,6 +56,9 @@ class TestSonicAclDscp(VppTestCase):
         self.bridged_interfaces = set()
         self.bound_interfaces = set()
         self.acls = set()
+        self.subinterfaces = []
+        self.addresses = []
+        self.neighbors = []
         self.created_pg_interfaces = []
         self.cleaning = False
         self.cleaned = False
@@ -87,6 +91,8 @@ class TestSonicAclDscp(VppTestCase):
             self.acls.add(reply.acl_index)
         elif name == "acl_interface_set_acl_list":
             self.bound_interfaces.add(kwargs["sw_if_index"])
+        elif name in ("create_subif", "create_vlan_subif"):
+            self.subinterfaces.append(reply.sw_if_index)
         elif name == "bridge_domain_add_del_v2" and kwargs.get("is_add", 1):
             self.bridge_domains.add(kwargs["bd_id"])
         elif name == "sw_interface_set_l2_bridge":
@@ -94,6 +100,10 @@ class TestSonicAclDscp(VppTestCase):
                 self.bridged_interfaces.add(kwargs["rx_sw_if_index"])
             else:
                 self.bridged_interfaces.discard(kwargs["rx_sw_if_index"])
+        elif name == "sw_interface_add_del_address" and kwargs.get("is_add", 1):
+            self.addresses.append((kwargs["sw_if_index"], kwargs["prefix"]))
+        elif name == "ip_neighbor_add_del" and kwargs.get("is_add", 1):
+            self.neighbors.append(dict(kwargs["neighbor"]))
         return reply
 
     def cli(self, command):
@@ -116,9 +126,17 @@ class TestSonicAclDscp(VppTestCase):
                    n_input=0, count=0, acls=[])
         for acl in sorted(self.acls, reverse=True):
             remove("acl_del", acl_index=acl)
+        for neighbor in reversed(self.neighbors):
+            remove("ip_neighbor_add_del", is_add=0, neighbor=neighbor)
+        for interface, prefix in reversed(self.addresses):
+            remove("sw_interface_add_del_address", sw_if_index=interface,
+                   is_add=0, prefix=prefix)
         for interface in sorted(self.bridged_interfaces):
             remove("sw_interface_set_l2_bridge", rx_sw_if_index=interface,
                    bd_id=0, enable=0)
+        for interface in reversed(self.subinterfaces):
+            remove("sw_interface_set_flags", sw_if_index=interface, flags=0)
+            remove("delete_subif", sw_if_index=interface)
         for vlan in sorted(self.bridge_domains, reverse=True):
             remove("bridge_domain_add_del_v2", bd_id=vlan, is_add=0)
         for interface in reversed(self.created_pg_interfaces):
@@ -167,9 +185,13 @@ class TestSonicAclDscp(VppTestCase):
     def ext_of(self, acl, rule=0):
         return self.api.sonic_acl_dump(acl_index=acl)[0].r[rule].ext
 
-    def packet(self, ipv6=False, dscp=0, ecn=0, fragment=False):
+    def packet(self, ipv6=False, dscp=0, ecn=0, fragment=False, routed=False,
+               tags=()):
         tc = ((dscp & 0x3f) << 2) | (ecn & 0x3)
-        packet = Ether(src="02:00:00:00:10:01", dst="02:00:00:00:10:02")
+        packet = Ether(src="02:00:00:00:10:01",
+                       dst="02:00:00:00:00:01" if routed else "02:00:00:00:10:02")
+        for vlan in tags:
+            packet /= Dot1Q(vlan=vlan)
         packet /= (IPv6(src="2001:db8:1::2", dst="2001:db8:2::2", tc=tc) if ipv6
                    else IP(src="192.0.2.2", dst="198.51.100.2", tos=tc))
         if fragment:
@@ -195,6 +217,16 @@ class TestSonicAclDscp(VppTestCase):
 
     def counter(self, acl, rule):
         return self.stats[f"/acl/{acl}/matches"][:, rule].sum_packets()
+
+    def hash_hits(self, acl, rule):
+        # Only the hash matcher increments this applied-entry hitcount. The
+        # normal ACL rule counter below increments on either lookup path.
+        dump = self.cli("show acl-plugin tables applied")
+        matches = re.findall(
+            rf"\bacl\s+{acl}\s+rule\s+{rule}\b[^\n]*\bhitcount\s+(\d+)", dump
+        )
+        self.assertTrue(matches, (acl, rule, dump))
+        return sum(map(int, matches))
 
     def test_exact_ecn_fragments_hash_and_linear(self):
         """Exact DSCP 51/9, ECN ignore, fragments, hash and linear paths."""
@@ -282,6 +314,57 @@ class TestSonicAclDscp(VppTestCase):
         self.acl([self.rule(51, 0x3f, action=0), self.rule()], index=acl)
         self.transmit(self.packet(dscp=51), expect=0)
         self.assertEqual(self.counter(acl, 0), 1)
+
+    def test_routed_ingress_and_egress_l3_offset(self):
+        """L3 input (offset 0) and L3 output (save_rewrite_length) extract DSCP."""
+        ingress = self.rpc("create_vlan_subif", sw_if_index=self.pgs[0],
+                           vlan_id=100).sw_if_index
+        egress = self.rpc("create_vlan_subif", sw_if_index=self.pgs[1],
+                          vlan_id=200).sw_if_index
+        for interface in (ingress, egress):
+            self.rpc("sw_interface_set_flags", sw_if_index=interface, flags=1)
+        for ipv6 in (False, True):
+            for interface, prefix in (
+                    (ingress, "2001:db8:1::1/64" if ipv6 else "192.0.2.1/24"),
+                    (egress, "2001:db8:2::1/64" if ipv6 else "198.51.100.1/24")):
+                self.rpc("sw_interface_add_del_address", sw_if_index=interface,
+                         is_add=1, prefix=prefix)
+            self.rpc("ip_neighbor_add_del", is_add=1,
+                     neighbor=dict(sw_if_index=egress, flags=1,
+                                   ip_address="2001:db8:2::2" if ipv6 else "198.51.100.2",
+                                   mac_address="02:00:00:00:10:02"))
+            deny = self.rule(action=0, ipv6=ipv6)
+            acl_in = self.acl([self.rule(51, 0x3f, ipv6=ipv6), deny])
+            acl_out = self.acl([self.rule(51, 0x3f, ipv6=ipv6), deny])
+            self.bind(ingress, acl_in)
+            self.bind(egress, acl_out, ingress=False)
+            captured = self.transmit(
+                self.packet(ipv6, dscp=51, tags=(100,), routed=True))
+            self.assertEqual(captured[0][Dot1Q].vlan, 200)
+            self.assertEqual(self.counter(acl_in, 0), 1)
+            self.assertEqual(self.counter(acl_out, 0), 1)
+            self.transmit(self.packet(ipv6, dscp=9, tags=(100,), routed=True),
+                          expect=0)
+            self.assertEqual(self.counter(acl_in, 1), 1)
+            self.assertEqual(self.counter(acl_out, 0), 1)
+
+    def test_dscp_hash_collision_same_5tuple(self):
+        """Two DSCP MATCH rules on one 5-tuple still classify after collision."""
+        self.bridge(self.pgs[:2])
+        self.cli("set acl-plugin use-hash-acl-matching 1")
+        for ipv6 in (False, True):
+            acl = self.acl([self.rule(51, 0x3f, ipv6=ipv6),
+                            self.rule(9, 0x3f, action=0, ipv6=ipv6),
+                            self.rule(ipv6=ipv6)])
+            self.bind(self.pgs[0], acl)
+            before = [self.hash_hits(acl, rule) for rule in (0, 1)]
+            self.transmit(self.packet(ipv6, dscp=51))
+            self.transmit(self.packet(ipv6, dscp=9), expect=0)
+            self.assertEqual(self.counter(acl, 0), 1)
+            self.assertEqual(self.counter(acl, 1), 1)
+            self.assertEqual(self.counter(acl, 2), 0)
+            self.assertEqual(self.hash_hits(acl, 0) - before[0], 1)
+            self.assertEqual(self.hash_hits(acl, 1) - before[1], 1)
 
 
 if __name__ == "__main__":
