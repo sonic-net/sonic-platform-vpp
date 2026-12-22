@@ -1,0 +1,9 @@
+common --check_direct_dependencies=off
+common --noincompatible_disallow_empty_glob
+
+# Resolve SONiC modules from the maintained registry branch, then the BCR.
+common --registry=https://raw.githubusercontent.com/sonic-net/sonic-bazel-registry/main
+common --registry=https://bcr.bazel.build/
+
+common --platforms=@sonic_build_infra//platforms:x86_64_trixie
+common --host_platform=@sonic_build_infra//platforms:x86_64_trixie
