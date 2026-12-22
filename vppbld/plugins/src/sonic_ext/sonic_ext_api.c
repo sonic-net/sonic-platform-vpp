@@ -108,7 +108,7 @@ vl_api_sonic_ext_mirror_encap_fixup_enable_disable_t_handler (
 
   rv = sonic_ext_mirror_encap_fixup_enable_disable (
     sw_if_index, ntohs (mp->gre_protocol), mp->hop_limit,
-    mp->enable ? 1 : 0);
+    ntohl (mp->sample_rate), ntohs (mp->truncate_size), mp->enable ? 1 : 0);
 
 exit:
   REPLY_MACRO (VL_API_SONIC_EXT_MIRROR_ENCAP_FIXUP_ENABLE_DISABLE_REPLY);

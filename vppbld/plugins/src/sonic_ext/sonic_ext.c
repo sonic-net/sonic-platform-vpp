@@ -15,6 +15,7 @@
 #include <sonic_ext/sonic_ext.h>
 
 #include <vlib/vlib.h>
+#include <vlib/threads.h>
 #include <vnet/plugin/plugin.h>
 #include <vnet/feature/feature.h>
 #include <vnet/interface.h>
@@ -914,17 +915,22 @@ VNET_SW_INTERFACE_ADD_DEL_FUNCTION (
  *
  * A stock TEB GRE mirror tunnel does not carry the mirror ethertype and
  * lets the underlay decrement the outer TTL.  This records the desired
- * {gre_protocol, ttl} for the tunnel's sw_if_index and enables the
- * sonic-ext-mirror-encap-fixup feature on its ethernet-output arc, which
- * rewrites the encapped copy.  Re-calling with enable=1 while already
- * enabled only refreshes the values (used on a SAI SET), so it never
- * re-toggles the feature arc.
+ * {gre_protocol, ttl, sample_rate, truncate_size} for the tunnel's
+ * sw_if_index and enables the sonic-ext-mirror-encap-fixup feature on
+ * its ethernet-output arc, which rewrites the encapped copy and applies
+ * optional 1:N sampling and inner-frame truncation.  Re-calling with
+ * enable=1 while already enabled only refreshes the values (used on a
+ * SAI SET), so it never re-toggles the feature arc.
  */
 int
 sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index, u16 gre_protocol,
-					     u8 ttl, int enable)
+					     u8 ttl, u32 sample_rate,
+					     u16 truncate_size, int enable)
 {
   sonic_ext_main_t *sem = &sonic_ext_main;
+  vlib_thread_main_t *tm = &vlib_thread_main;
+  sonic_ext_mirror_encap_cfg_t *cfg;
+  u32 n_threads;
   int rv;
 
   if (enable)
@@ -932,10 +938,18 @@ sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index, u16 gre_protocol,
       u8 was_enabled;
 
       vec_validate (sem->mirror_encap_cfg, sw_if_index);
-      was_enabled = sem->mirror_encap_cfg[sw_if_index].enabled;
-      sem->mirror_encap_cfg[sw_if_index].gre_protocol = gre_protocol;
-      sem->mirror_encap_cfg[sw_if_index].ttl = ttl;
-      sem->mirror_encap_cfg[sw_if_index].enabled = 1;
+      cfg = vec_elt_at_index (sem->mirror_encap_cfg, sw_if_index);
+      was_enabled = cfg->enabled;
+      cfg->gre_protocol = gre_protocol;
+      cfg->ttl = ttl;
+      cfg->sample_rate = sample_rate;
+      cfg->truncate_size = truncate_size;
+      cfg->enabled = 1;
+
+      n_threads = tm->n_vlib_mains ? tm->n_vlib_mains : 1;
+      vec_validate_init_empty (cfg->sample_seq, n_threads - 1, 0);
+      clib_memset (cfg->sample_seq, 0,
+		   vec_len (cfg->sample_seq) * sizeof (cfg->sample_seq[0]));
 
       if (was_enabled)
 	return 0;
@@ -944,7 +958,10 @@ sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index, u16 gre_protocol,
 					"sonic-ext-mirror-encap-fixup",
 					sw_if_index, 1, 0, 0);
       if (rv)
-	sem->mirror_encap_cfg[sw_if_index].enabled = 0;
+	{
+	  cfg->enabled = 0;
+	  vec_free (cfg->sample_seq);
+	}
       return rv;
     }
 
@@ -953,9 +970,13 @@ sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index, u16 gre_protocol,
 				    0, 0, 0);
   if (sw_if_index < vec_len (sem->mirror_encap_cfg))
     {
-      sem->mirror_encap_cfg[sw_if_index].enabled = 0;
-      sem->mirror_encap_cfg[sw_if_index].gre_protocol = 0;
-      sem->mirror_encap_cfg[sw_if_index].ttl = 0;
+      cfg = vec_elt_at_index (sem->mirror_encap_cfg, sw_if_index);
+      cfg->enabled = 0;
+      cfg->gre_protocol = 0;
+      cfg->ttl = 0;
+      cfg->sample_rate = 0;
+      cfg->truncate_size = 0;
+      vec_free (cfg->sample_seq);
     }
   return rv;
 }

@@ -478,15 +478,21 @@ show_sonic_ext_mirror_encap_command_fn (vlib_main_t *vm,
 
   vlib_cli_output (vm, "sonic-ext mirror-encap fixups: %llu",
 		   sem->mirror_encap_fixups);
+  vlib_cli_output (vm, "sonic-ext mirror-encap sampled-drops: %llu",
+		   sem->mirror_encap_sampled_drops);
+  vlib_cli_output (vm, "sonic-ext mirror-encap truncates: %llu",
+		   sem->mirror_encap_truncates);
   for (i = 0; i < vec_len (sem->mirror_encap_cfg); i++)
     {
       sonic_ext_mirror_encap_cfg_t *c =
 	vec_elt_at_index (sem->mirror_encap_cfg, i);
       if (!c->enabled)
 	continue;
-      vlib_cli_output (vm, "  %U: gre-protocol 0x%04x ttl %u",
+      vlib_cli_output (vm,
+		       "  %U: gre-protocol 0x%04x ttl %u sample-rate %u "
+		       "truncate-size %u",
 		       format_vnet_sw_if_index_name, vnm, i, c->gre_protocol,
-		       c->ttl);
+		       c->ttl, c->sample_rate, c->truncate_size);
     }
   return 0;
 }

@@ -267,9 +267,12 @@ typedef struct
  * GRE tunnel sw_if_index. */
 typedef struct
 {
-  u16 gre_protocol; /* GRE ethertype to stamp on the wire (host order) */
-  u8 ttl;	    /* exact outer IPv4 TTL to stamp */
+  u16 gre_protocol;  /* GRE ethertype to stamp on the wire (host order) */
+  u8 ttl;	     /* exact outer IPv4 TTL to stamp */
   u8 enabled;
+  u16 truncate_size; /* max inner L2 bytes to keep; 0 = no truncation */
+  u32 sample_rate;   /* 1-in-N; 0 or 1 = every packet */
+  u32 *sample_seq;   /* per-worker 1:N counter, indexed by thread_index */
 } sonic_ext_mirror_encap_cfg_t;
 
 /* An L2 isolation group (SAI isolation group): frames received on an
@@ -512,6 +515,8 @@ typedef struct
   u64 trim_drop;         /* eligible but trim queue also congested */
   u64 trim_admit_fail;   /* original-queue admission failures observed */
   u64 mirror_encap_fixups;
+  u64 mirror_encap_sampled_drops;
+  u64 mirror_encap_truncates;
 
   /* sonic-ext-copp-ifout: ethertype -> policer binding table. */
   sonic_ext_copp_ifout_entry_t copp_ifout_entries[SONIC_EXT_COPP_IFOUT_MAX_ENTRIES];
@@ -799,13 +804,16 @@ int sonic_ext_isolation_group_member_add_del (u32 id, u32 sw_if_index,
 int sonic_ext_isolation_group_bind (u32 sw_if_index, u32 id);
 
 /* Enable / disable the Everflow mirror encap fixup on a mirror GRE tunnel
- * sw_if_index.  enable=1 records {gre_protocol, ttl} and turns on the
- * sonic-ext-mirror-encap-fixup feature on that interface's ethernet-output
- * arc; calling it again while enabled just updates the values; enable=0
- * removes the feature.  Driven from the SAI-VPP layer per Everflow ERSPAN
- * session. */
+ * sw_if_index.  enable=1 records {gre_protocol, ttl, sample_rate,
+ * truncate_size} and turns on the sonic-ext-mirror-encap-fixup feature on
+ * that interface's ethernet-output arc; calling it again while enabled
+ * just updates the values; enable=0 removes the feature.  Driven from the
+ * SAI-VPP layer per Everflow ERSPAN session.  sample_rate 0 or 1 mirrors
+ * every packet; truncate_size 0 leaves the inner frame intact. */
 int sonic_ext_mirror_encap_fixup_enable_disable (u32 sw_if_index,
 						 u16 gre_protocol, u8 ttl,
+						 u32 sample_rate,
+						 u16 truncate_size,
 						 int enable);
 
 /* Deferred mirror of an ingress ACL mirror rule (acl_ext.c action ()):
