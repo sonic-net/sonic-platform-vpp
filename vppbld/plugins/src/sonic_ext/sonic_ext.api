@@ -73,15 +73,18 @@ autoreply define sonic_ext_egress_mirror_enable_disable
 /** \brief Enable / disable the Everflow mirror encap fixup on a mirror GRE
     tunnel.  Registers sonic-ext-mirror-encap-fixup on that interface's
     ethernet-output arc, which stamps the exact outer IPv4 TTL and the GRE
-    protocol (ethertype) on the encapped copy after GRE encap.  enable=1
-    installs/updates the {gre_protocol, hop_limit} values; enable=0 removes
-    the fixup.
+    protocol (ethertype) on the encapped copy after GRE encap, then applies
+    optional 1:N sampling and inner-frame truncation.  enable=1
+    installs/updates the {gre_protocol, hop_limit, sample_rate,
+    truncate_size} values; enable=0 removes the fixup.
     @param client_index - opaque cookie to identify the sender
     @param context - sender context, to match reply w/ request
     @param sw_if_index - the mirror GRE tunnel to enable/disable the fixup on
     @param gre_protocol - GRE ethertype to stamp (e.g. 0x88BE for Everflow)
     @param hop_limit - exact outer IPv4 TTL to stamp (must be non-zero)
     @param enable - 1 to install/update, 0 to remove
+    @param sample_rate - 1-in-N sampling; 0 or 1 mirrors every packet
+    @param truncate_size - max inner L2 frame bytes to keep; 0 = no truncation
 */
 autoreply define sonic_ext_mirror_encap_fixup_enable_disable
 {
@@ -91,6 +94,8 @@ autoreply define sonic_ext_mirror_encap_fixup_enable_disable
   u16 gre_protocol;
   u8 hop_limit;
   bool enable;
+  u32 sample_rate;
+  u16 truncate_size;
 };
 
 /** \brief Ask whether a sonic-ext feature is enabled in startup.conf.
